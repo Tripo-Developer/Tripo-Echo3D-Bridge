@@ -6,8 +6,11 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 import echo3d_bridge
 from echo3d_bridge import auto_update as update
+from echo3d_bridge.manifest_signing import verify_manifest
 
 
 def load_release_package():
@@ -57,6 +60,12 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(manifest["id"], "echo3d-bridge")
         self.assertEqual(manifest["packages"]["default"]["url"], url)
         self.assertEqual(len(manifest["packages"]["default"]["sha256"]), 64)
+        key = Ed25519PrivateKey.generate()
+        signed = self.release.sign_manifest(manifest, key.private_bytes_raw().hex(), key.public_key())
+        self.assertEqual(verify_manifest(signed, key.public_key()), manifest)
+        with self.assertRaises(ValueError):
+            self.release.sign_manifest(manifest, key.private_bytes_raw().hex(),
+                                       Ed25519PrivateKey.generate().public_key())
 
     def test_stage_mac_keeps_the_apple_silicon_disk_image(self):
         tag = self.release.source_tag()
@@ -85,7 +94,8 @@ class ReleasePackageTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         script = (root / "build.sh").read_text(encoding="utf-8")
         workflow = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertIn("codesign --force --deep --sign -", script)
+        self.assertIn('--codesign-identity "$identity"', script)
+        self.assertIn('notarize "$dmg" "$dmg"', script)
         self.assertIn("hdiutil create", script)
         self.assertIn("-format UDRW", script)
         self.assertIn('ln -s /Applications', script)

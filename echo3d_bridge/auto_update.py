@@ -9,9 +9,9 @@ A published package is a zip with exactly two entries:
 - ``Tripo-Echo3D-Bridge.exe``
 - ``version.txt`` containing one assignment, ``__version__ = "x.y.z"``
 
-The zip SHA-256 is the manifest digest. ``version.txt`` is read as a literal,
-never executed. ``TRIPO_UPDATE_CHECK=0`` disables checks.
-``TRIPO_UPDATE_URL`` may point at ``http://127.0.0.1`` for a local manifest.
+The Ed25519-signed manifest binds the ZIP SHA-256, URL, channel and version.
+``version.txt`` is read as a literal. ``TRIPO_UPDATE_CHECK=0`` disables checks.
+``TRIPO_UPDATE_URL`` may point at ``http://127.0.0.1`` for a local signed manifest.
 """
 from pathlib import Path, PurePosixPath
 import ast
@@ -32,6 +32,8 @@ import zipfile
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .manifest_signing import embedded_public_key, load_manifest, verify_manifest
+
 
 PLUGIN_ID = "echo3d-bridge"
 CHANNEL = "intl"  # A domestic package build must replace this literal.
@@ -43,7 +45,6 @@ MAX_BYTES = 65536
 TTL = 24 * 60 * 60
 EXE_NAME = "Tripo-Echo3D-Bridge.exe"
 VERSION_NAME = "version.txt"
-LATEST_NAME = "Tripo3d_echo3d_Bridge-latest.zip"
 ALLOWED_HOSTS = frozenset({"tripo-public.tripo3d.ai", "tripo-public.tripo3d.com",
                            "assets.cdn.tripo3d.com", "tripo-cn-files.tripo3d.com"})
 MAX_DOWNLOAD = 200 * 1024 * 1024
@@ -110,7 +111,7 @@ def resolve(manifest, current):
         raise ValueError("invalid package SHA-256")
     result = {"available": latest_v > current_v, "current": current, "latest": version_text(latest),
               "url": url, "sha256": digest.lower(), "channel": manifest.get("channel"),
-              "auto_install": manifest.get("channel") == CHANNEL,
+              "auto_install": False,
               "notes": "", "feature_version": "", "release_url": ""}
     feature = manifest.get("feature_release")
     if result["available"] and isinstance(feature, dict):
@@ -126,39 +127,33 @@ def resolve(manifest, current):
     return result
 
 
-def latest_package_url():
-    return channel_base() + LATEST_NAME
-
-
 def sources():
     override = os.environ.get("TRIPO_UPDATE_URL")
     return [safe_url(override, True)] if override else [channel_base() + "manifest.json"]
 
 
-def fetch(url, local=False, method="GET"):
+def fetch(url, local=False):
     safe_url(url, local)
-    request = Request(url, method=method, headers={"User-Agent": USER_AGENT})
+    request = Request(url, headers={"User-Agent": USER_AGENT})
     with build_opener(SafeRedirect(local)).open(request, timeout=TIMEOUT) as response:
-        if method == "HEAD":
-            published = response.headers.get("x-amz-meta-version") or response.headers.get("x-oss-meta-version")
-            digest = response.headers.get("x-amz-meta-sha256") or response.headers.get("x-oss-meta-sha256") or ""
-            if not published:
-                raise ValueError("missing package version")
-            return published, digest
         raw = response.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError("manifest too large")
-        return json.loads(raw)
+        return load_manifest(raw)
 
 
 def check(current, cache_dir, urls=None, now=None, force=False):
     """Run on a worker. Cache the manifest, not the derived button state."""
     if os.environ.get("TRIPO_UPDATE_CHECK") == "0":
         return {"disabled": True}
+    try:
+        public_key = embedded_public_key()
+    except (OSError, ValueError):
+        return {"error": "Update verification key is unavailable"}
     urls = sources() if urls is None else urls
     now = time.time() if now is None else now
     version(current)
-    key = hashlib.sha256(json.dumps([PLUGIN_ID, current, urls]).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([PLUGIN_ID, "signed", current, urls]).encode()).hexdigest()
     cache = Path(cache_dir) / (key + ".json")
 
     def save(entry):
@@ -178,20 +173,16 @@ def check(current, cache_dir, urls=None, now=None, force=False):
                 except OSError:
                     pass
 
-    def legacy(latest, url, digest=""):
-        verified = digest.lower() if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest) else ""
-        return {"available": version(latest) > version(current), "current": current,
-                "latest": version_text(latest), "url": safe_url(url), "sha256": verified,
-                "channel": CHANNEL if verified else "", "auto_install": bool(verified),
-                "notes": "", "feature_version": "", "release_url": ""}
+    def resolve_signed(signed_manifest):
+        result = resolve(verify_manifest(signed_manifest, public_key), current)
+        result["auto_install"] = result["channel"] == CHANNEL
+        return result
 
     try:
-        saved = json.loads(cache.read_text(encoding="utf-8"))
+        saved = load_manifest(cache.read_bytes())
         if not force and 0 <= now - saved["time"] < TTL:
             if "manifest" in saved:
-                result = resolve(saved["manifest"], current)
-            elif "legacy" in saved:
-                result = legacy(**saved["legacy"])
+                result = resolve_signed(saved["manifest"])
             else:
                 result = {"error": str(saved["error"])[:200]}
             result["cached"] = True
@@ -202,22 +193,14 @@ def check(current, cache_dir, urls=None, now=None, force=False):
     for url in urls:
         try:
             manifest = fetch(url, local=bool(os.environ.get("TRIPO_UPDATE_URL")))
-            result = resolve(manifest, current)
+            result = resolve_signed(manifest)
             save({"manifest": manifest})
             return result
-        except Exception as exc:
+        except ValueError as exc:
+            errors.append(str(exc))
+        except (OSError, KeyError, TypeError) as exc:
             errors.append(type(exc).__name__)
-    # The published object is the latest zip. A missing manifest must not hide that package.
-    if not os.environ.get("TRIPO_UPDATE_URL") and set(urls) == set(sources()):
-        try:
-            url = latest_package_url()
-            published, digest = fetch(url, method="HEAD")
-            result = legacy(published, url, digest)
-            save({"legacy": {"latest": published, "url": url, "digest": digest}})
-            return result
-        except Exception as exc:
-            errors.append(type(exc).__name__)
-    error = "all update sources failed: " + ", ".join(errors)
+    error = "all update sources failed: " + ", ".join(errors)[:200]
     save({"error": error})
     return {"error": error}
 

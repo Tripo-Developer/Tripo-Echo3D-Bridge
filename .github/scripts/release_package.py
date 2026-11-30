@@ -1,7 +1,8 @@
-"""Validate Echo3D release packages without building or uploading."""
+"""Package and validate Echo3D releases and sign update manifests."""
 
 import argparse
 import ast
+import base64
 import hashlib
 import json
 import os
@@ -10,6 +11,8 @@ import shutil
 import sys
 import zipfile
 from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = "Tripo3d_echo3d_Bridge"
@@ -20,6 +23,9 @@ MAC_DMGS = (
 sys.path.insert(0, str(ROOT))
 
 from echo3d_bridge import auto_update as update  # noqa: E402
+from echo3d_bridge.manifest_signing import (  # noqa: E402
+    load_manifest, manifest_bytes, public_key_from_hex, verify_manifest,
+)
 
 
 def source_record():
@@ -41,18 +47,20 @@ def source_tag():
     return "v" + source_record()
 
 
-def check_source(tag):
+def validate_tag(tag):
     if not re.fullmatch(r"v\d+\.\d+\.\d+", tag or ""):
         raise ValueError("Expected a stable tag such as v1.1.0")
+
+
+def check_source(tag):
+    validate_tag(tag)
     expected = source_tag()
-    if update.version(tag) != update.version(source_record()):
-        raise ValueError(f"Release tag {tag} does not match __version__ {expected}")
     if tag != expected:
         raise ValueError(f"Release tag {tag} does not match __version__ {expected}")
 
 
 def validate(archive, tag):
-    check_source(tag)
+    validate_tag(tag)
     update.archive_info(archive, tag)
     with zipfile.ZipFile(archive) as package:
         if package.testzip() is not None:
@@ -76,7 +84,7 @@ def pack(exe, tag, destination):
 
 
 def mac_archive_name(tag):
-    check_source(tag)
+    validate_tag(tag)
     return f"{PACKAGE}-mac-{tag}.zip"
 
 
@@ -125,12 +133,25 @@ def manifest_for(archive, tag, url):
     return manifest
 
 
+def sign_manifest(manifest, private_key_hex, public_key):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", private_key_hex or ""):
+        raise ValueError("An Ed25519 update private key must be 64 hexadecimal characters")
+    private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex))
+    signature = private_key.sign(manifest_bytes(manifest))
+    signed = dict(manifest, signature=base64.b64encode(signature).decode("ascii"))
+    verify_manifest(signed, public_key)
+    return signed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("version", "tag", "check", "pack", "stage-mac", "manifest"))
+    parser.add_argument("command", choices=(
+        "version", "tag", "check", "pack", "stage-mac", "public-key", "sign-manifest", "verify-manifest",
+    ))
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--url")
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.command == "version":
@@ -138,6 +159,14 @@ def main():
         return
     if args.command == "tag":
         print(source_tag())
+        return
+    if args.command == "public-key":
+        if args.output is None:
+            parser.error("public-key requires --output")
+        key = os.environ.get("TRIPO_UPDATE_PUBLIC_KEY")
+        public_key_from_hex(key)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(key.lower() + "\n", encoding="ascii")
         return
     tag = os.environ["RELEASE_TAG"]
     if args.command == "check":
@@ -154,10 +183,26 @@ def main():
             parser.error("stage-mac requires --archive")
         print(stage_mac(args.archive, tag, ROOT / "release-assets"))
         return
-    if not all([args.archive, args.url, args.output]):
-        parser.error("manifest requires --archive, --url and --output")
-    result = manifest_for(args.archive, tag, args.url)
-    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if not (args.archive and args.url):
+        parser.error(f"{args.command} requires --archive and --url")
+    public_key = public_key_from_hex(os.environ.get("TRIPO_UPDATE_PUBLIC_KEY"))
+    manifest = manifest_for(args.archive, tag, args.url)
+    if args.command == "verify-manifest":
+        if args.manifest is None:
+            parser.error("verify-manifest requires --manifest")
+        signed = load_manifest(args.manifest.read_bytes())
+        verified = verify_manifest(signed, public_key)
+        resolved = update.resolve(verified, "0.0.0")
+        expected = update.resolve(manifest, "0.0.0")
+        if any(resolved[field] != expected[field] for field in ("latest", "channel", "url", "sha256")):
+            raise ValueError("Signed manifest does not match the release package")
+        return
+    if args.output is None:
+        parser.error("sign-manifest requires --output")
+    check_source(tag)
+    signed = sign_manifest(manifest, os.environ.get("TRIPO_UPDATE_PRIVATE_KEY"), public_key)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(signed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(args.output)
 
 

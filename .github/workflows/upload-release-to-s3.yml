@@ -1,7 +1,7 @@
 name: Upload Release
 
 # Store the Feishu webhook in the FEISHU_WEBHOOK_TOKEN secret, as a full URL or as the token after hook/.
-# Upload the Windows and macOS packages. manifest.json and the Windows latest zip are the automatic update.
+# Upload signed release assets. The updater verifies manifest.json before trusting the Windows ZIP.
 # The macOS zip contains the Apple silicon disk image and is published as Tripo3d_echo3d_Bridge-mac-latest.zip. There is no domestic package.
 
 on:
@@ -17,7 +17,7 @@ on:
         default: true
         type: boolean
       update_latest:
-        description: Update latest ZIP and manifest (also used for rollback)
+        description: Update latest ZIPs and signed manifest (also used to restore a signed release)
         required: true
         default: true
         type: boolean
@@ -56,6 +56,8 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - name: Install manifest verification dependency
+        run: python -m pip install 'cryptography>=44,<51'
 
       - name: Download Windows release asset
         id: package_name
@@ -73,17 +75,25 @@ jobs:
           asset_name: ${{ env.PACKAGE_NAME }}-mac-${{ inputs.release_tag }}.zip
           github_token: ${{ github.token }}
 
-      - name: Validate package and generate manifest
+      - name: Download signed update manifest
+        uses: ./.github/actions/download-release-asset
+        with:
+          release_tag: ${{ inputs.release_tag }}
+          asset_name: manifest.json
+          github_token: ${{ github.token }}
+
+      - name: Verify signed manifest and packages
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
           ZIP_NAME: ${{ steps.package_name.outputs.zip_name }}
           MAC_ZIP: ${{ steps.mac_package.outputs.zip_name }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release_package.py manifest \
+          python3 .github/scripts/release_package.py verify-manifest \
             --archive "$ZIP_NAME" \
             --url "https://tripo-public.tripo3d.ai/plugins/echo3d-bridge/$ZIP_NAME" \
-            --output manifest.json
+            --manifest manifest.json
           python3 .github/scripts/release_package.py stage-mac --archive "$MAC_ZIP"
 
       - name: Configure AWS credentials

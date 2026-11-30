@@ -75,16 +75,32 @@ Windows, from this folder:
 ./build.ps1
 ```
 
-The executable is `dist/Tripo-Echo3D-Bridge.exe`.
+The executable is `dist/Tripo-Echo3D-Bridge.exe`. **Publish Release** applies a timestamped Authenticode signature and verifies the publisher before creating the release ZIP.
 
-The packaged Windows app checks `https://tripo-public.tripo3d.ai/plugins/echo3d-bridge/manifest.json` once a day (a domestic build uses the `assets.cdn.tripo3d.com` channel). If that manifest is missing, it reads the version from `https://tripo-public.tripo3d.ai/plugins/echo3d-bridge/Tripo3d_echo3d_Bridge-latest.zip`. The footer button checks again on click. When a newer package for the same channel is available, a second click downloads the zip, checks its SHA-256, and replaces this executable after the window closes. The zip contains `Tripo-Echo3D-Bridge.exe` and `version.txt` (`__version__ = "x.y.z"`). `TRIPO_UPDATE_CHECK=0` turns the check off. Running `python desktop_main.py` only reports the new version; it does not replace the source tree.
+The app checks the release CDN's `manifest.json` once a day and verifies its Ed25519 signature with the public key embedded at build time. The footer button checks again on click. On packaged Windows builds, a verified newer release for the same channel can be installed with a second click. The app checks the ZIP against the signed manifest's SHA-256 before replacing the executable after the window closes. A missing key, manifest or valid signature blocks installation. The Windows ZIP contains `Tripo-Echo3D-Bridge.exe` and `version.txt` (`__version__ = "x.y.z"`). `TRIPO_UPDATE_CHECK=0` turns checks off.
 
 macOS, on a Mac:
 
 ```bash
-./build.sh
+bash ./build.sh
 ```
 
-The app is `dist/Tripo-Echo3D-Bridge.app`. On Apple silicon it also writes `dist/Tripo-Echo3D-Bridge-macOS-arm64.zip` and a drag-to-Applications disk image, `dist/Tripo-Echo3D-Bridge-macOS-arm64.dmg`. Intel Macs are not supported. A Windows machine cannot build this package. **Publish Release** builds it on macOS 15. The first launch may require Control-click → Open, because the app is not notarized.
+On Apple silicon, the script builds a `.app`, portable ZIP and drag-to-Applications DMG in `dist/`. A local build uses ad-hoc signing by default. To create signed and notarized local packages, set `TRIPO_MAC_SIGNING_IDENTITY` to the exact `Developer ID Application: … (TEAMID)` name in your keychain and `TRIPO_MAC_NOTARY_PROFILE` to a profile created with `xcrun notarytool store-credentials`. **Publish Release** builds on macOS 15 and requires Developer ID signing and Apple notarization.
+
+### Release signing setup
+
+Configure the following in GitHub Actions before publishing:
+
+| Purpose | Repository variables | Repository secrets |
+| --- | --- | --- |
+| Update manifest | `TRIPO_UPDATE_PUBLIC_KEY` | `TRIPO_UPDATE_PRIVATE_KEY` |
+| Windows Authenticode | `AZURE_SIGNING_CLIENT_ID`, `AZURE_SIGNING_TENANT_ID`, `AZURE_SIGNING_SUBSCRIPTION_ID`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`, `TRIPO_WINDOWS_SIGNER_SUBJECT` | |
+| macOS signing and notarization | | `APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID` |
+
+- Generate the update key pair once in a trusted environment with `Ed25519PrivateKey.generate()` from `cryptography`. Store `key.private_bytes_raw().hex()` as the Actions secret and `key.public_key().public_bytes_raw().hex()` as the Actions variable. Installed clients pin that public key.
+- For Windows, configure the Azure Artifact Signing public-trust profile with Tripo's verified signing identity. Grant the federated GitHub identity the **Artifact Signing Certificate Profile Signer** role on the profile. Set `TRIPO_WINDOWS_SIGNER_SUBJECT` to the exact certificate subject reported by `(Get-AuthenticodeSignature -LiteralPath <signed-exe>).SignerCertificate.Subject`. [Microsoft setup guide](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations)
+- For macOS, use the same five Actions Secrets as ZBrush Bridge. Set `APPLE_CERTIFICATE_P12` to the base64-encoded Developer ID Application `.p12` export and `APPLE_CERTIFICATE_PASSWORD` to its export password. Set `APPLE_ID`, `APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID` for notarization. CI uses the Developer ID Application identity for that team from the imported certificate and checks the notarized DMG with Gatekeeper. [Apple signing and notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/)
+
+Run **Publish Release** to create the signed release and **Upload Release** to distribute it to the CDN. The upload verifies the release manifest against the Windows ZIP and uploads the same signed manifest. Existing releases without a signed manifest cannot be restored with that workflow. For the first migration, users can install the new signed Windows build directly from GitHub Releases to get manifest verification on future updates. The new client still requires a version greater than its own for automatic installation.
 
 Development check: `python -m unittest discover -s tests -v`. The listener binds both IPv4 and IPv6 loopback. `web/bridge-client.html` is an optional protocol tool on port 60710, not the Bridge window.

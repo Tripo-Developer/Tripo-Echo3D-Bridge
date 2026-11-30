@@ -29,7 +29,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: publish-release
@@ -51,6 +51,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - name: Install manifest signing dependency and validate public key
+        env:
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
+        run: |
+          python -m pip install 'cryptography>=44,<51'
+          python .github/scripts/release_package.py public-key --output "$RUNNER_TEMP/update_public_key.hex"
       - name: Show current and release versions
         id: version
         env:
@@ -112,7 +118,10 @@ jobs:
   build:
     name: Build Windows package
     needs: verify
-    runs-on: windows-latest
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v6
         with:
@@ -126,7 +135,37 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Build executable
         shell: pwsh
+        env:
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
         run: ./build.ps1
+      - name: Sign in to Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_SIGNING_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SIGNING_SUBSCRIPTION_ID }}
+      - name: Sign executable
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\Tripo-Echo3D-Bridge.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify Authenticode signature and publisher
+        shell: pwsh
+        env:
+          TRIPO_WINDOWS_SIGNER_SUBJECT: ${{ vars.TRIPO_WINDOWS_SIGNER_SUBJECT }}
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath dist/Tripo-Echo3D-Bridge.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or !$sig.TimeStamperCertificate) {
+            throw "Expected a valid timestamped Authenticode signature. Status: $($sig.Status)"
+          }
+          if (!$env:TRIPO_WINDOWS_SIGNER_SUBJECT -or $sig.SignerCertificate.Subject -cne $env:TRIPO_WINDOWS_SIGNER_SUBJECT) {
+            throw 'The Authenticode signer subject does not match the configured publisher.'
+          }
       - name: Package release zip
         shell: pwsh
         env:
@@ -152,24 +191,86 @@ jobs:
       - name: Verify Apple silicon
         run: test "$(uname -m)" = "arm64"
       - name: Build app and disk image
+        env:
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          echo "$(brew --prefix python@3.11)/bin" >> "$GITHUB_PATH"
-          export PATH="$(brew --prefix python@3.11)/bin:$PATH"
-          python3.11 -c "import tkinter"
-          chmod +x build.sh
-          ./build.sh
+          missing=0
+          for name in APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing GitHub Actions secret $name"
+              missing=1
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/macos-signing.XXXXXX")"
+          keychain="$signing_dir/signing.keychain-db"
+          previous_keychains=()
+          while IFS= read -r path; do
+            previous_keychains+=("$path")
+          done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"(.+)"$/\1/')
+          cleanup_signing() {
+            security list-keychains -d user -s ${previous_keychains[@]+"${previous_keychains[@]}"} || true
+            security delete-keychain "$keychain" || true
+            rm -rf "$signing_dir"
+          }
+          trap cleanup_signing EXIT
+          keychain_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 -D > "$signing_dir/certificate.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$signing_dir/certificate.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$signing_dir/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain" ${previous_keychains[@]+"${previous_keychains[@]}"}
+          TRIPO_MAC_SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$keychain" \
+            | awk -F '"' -v team="$APPLE_TEAM_ID" '
+                /^ *[0-9]+\)/ && $2 ~ /^Developer ID Application: / {
+                  suffix = " (" team ")"
+                  if (substr($2, length($2) - length(suffix) + 1) == suffix) {
+                    identity = $2
+                    count++
+                  }
+                }
+                END { if (count == 1) print identity }
+              ')"
+          if [[ -z "$TRIPO_MAC_SIGNING_IDENTITY" ]]; then
+            echo "::error::APPLE_CERTIFICATE_P12 must contain one valid Developer ID Application identity for APPLE_TEAM_ID"
+            exit 1
+          fi
+          export TRIPO_MAC_SIGNING_IDENTITY
+          export TRIPO_MAC_NOTARY_PROFILE=tripo-release
+          export TRIPO_MAC_SIGNING_KEYCHAIN="$keychain"
+          xcrun notarytool store-credentials "$TRIPO_MAC_NOTARY_PROFILE" --keychain "$keychain" \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          unset APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID
+          "$(brew --prefix python@3.11)/bin/python3.11" -m venv "$RUNNER_TEMP/tripo-python"
+          echo "$RUNNER_TEMP/tripo-python/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/tripo-python/bin:$PATH"
+          python -c "import tkinter"
+          bash ./build.sh
       - name: Smoke-test packaged app
         run: |
           set -euo pipefail
-          export PATH="$(brew --prefix python@3.11)/bin:$PATH"
           executable="dist/Tripo-Echo3D-Bridge.app/Contents/MacOS/Tripo-Echo3D-Bridge"
           file "$executable"
           codesign --verify --deep --strict dist/Tripo-Echo3D-Bridge.app
+          codesign --verify dist/Tripo-Echo3D-Bridge-macOS-arm64.dmg
+          xcrun stapler validate dist/Tripo-Echo3D-Bridge-macOS-arm64.dmg
           "$executable" > /tmp/tripo-echo3d-bridge.log 2>&1 &
           bridge_pid=$!
           trap 'kill "$bridge_pid" 2>/dev/null || true' EXIT
-          if ! python3.11 - <<'PY'
+          if ! python - <<'PY'
           import asyncio
           import json
           import socket
@@ -224,6 +325,8 @@ jobs:
     name: Publish GitHub Release
     needs: [verify, build, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -240,6 +343,11 @@ jobs:
         with:
           name: echo3d-release-macos
           path: artifacts/macos
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Install manifest signing dependency
+        run: python -m pip install 'cryptography>=44,<51'
       - name: Assemble macOS release zip
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
@@ -257,6 +365,18 @@ jobs:
           )
           python3 .github/scripts/release_package.py stage-mac \
             --archive "release-assets/Tripo3d_echo3d_Bridge-mac-${RELEASE_TAG}.zip"
+      - name: Sign Windows update manifest
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
+          TRIPO_UPDATE_PRIVATE_KEY: ${{ secrets.TRIPO_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          archive="Tripo3d_echo3d_Bridge-${RELEASE_TAG}.zip"
+          python .github/scripts/release_package.py sign-manifest \
+            --archive "release-assets/$archive" \
+            --url "https://tripo-public.tripo3d.ai/plugins/echo3d-bridge/$archive" \
+            --output release-assets/manifest.json
       - name: Publish complete GitHub Release
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
@@ -276,6 +396,6 @@ jobs:
             fi
           fi
           gh release create "$RELEASE_TAG" --target "$(git rev-parse HEAD)" --title "$RELEASE_TAG" --generate-notes --draft
-          gh release upload "$RELEASE_TAG" release-assets/*.zip
+          gh release upload "$RELEASE_TAG" release-assets/*.zip release-assets/manifest.json
           gh release edit "$RELEASE_TAG" --draft=false
           echo "Published $RELEASE_TAG with Windows and macOS packages. Run Upload Release to distribute." >> "$GITHUB_STEP_SUMMARY"
