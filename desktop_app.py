@@ -5,6 +5,7 @@ import asyncio
 import errno
 import os
 import queue
+import secrets
 import socket
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from desktop_ui import GREEN, MUTED, RED, TEXT, BridgeWindow
 from cloud_receiver import Ledger, Receiver, collection_scope
 from echo3d_bridge import __version__
 from echo3d_bridge.auto_update import Updater, packaged_executable, update_display
-from echo3d_bridge.server import Relay, serve, PORT, MAX_MESSAGE_BYTES, DEFAULT_INBOX
+from echo3d_bridge.server import Relay, serve, PORT, MAX_MESSAGE_BYTES, DEFAULT_INBOX, is_allowed_origin
 from echo3d_bridge.settings import APP_DATA, clear_cached_transfers, load_inbox, save_inbox, validate_inbox
 
 HOST = "127.0.0.1"
@@ -55,11 +56,14 @@ def serve_demo(connection, request):
 
 class RelayRuntime:
     def __init__(self, events: queue.Queue[tuple[str, dict]], inbox: Path,
-                 *, port: int = PORT, retry_interval: float = 3.0):
+                 *, port: int = PORT, retry_interval: float = 3.0,
+                 pairing_token: str | None = None, require_confirmation: bool = True):
         self.events, self.loop = events, asyncio.new_event_loop()
         self.inbox = inbox
         self.port = port
         self.retry_interval = retry_interval
+        self.pairing_token = pairing_token or secrets.token_urlsafe(24)
+        self.require_confirmation = require_confirmation
         self.thread = threading.Thread(target=self._run, name="echo3d-bridge", daemon=True)
         self.stop_event: asyncio.Event | None = None
         self.server = None
@@ -85,9 +89,24 @@ class RelayRuntime:
         finally:
             self.loop.close()
 
+    def _process_request(self, connection, request):
+        response = serve_demo(connection, request)
+        if response is not None:
+            return response
+        origin = request.headers.get('Origin') if hasattr(request, 'headers') else None
+        if not is_allowed_origin(request.path, origin, port=self.port):
+            return connection.respond(HTTPStatus.FORBIDDEN, 'Origin not allowed\n')
+        return None
+
     async def _serve(self):
         self.stop_event = asyncio.Event()
-        self.relay = Relay(event_sink=self._emit, inbox=self.inbox)
+        self.relay = Relay(
+            event_sink=self._emit,
+            inbox=self.inbox,
+            pairing_token=self.pairing_token,
+            require_pairing_for=('echo3d',),
+            require_confirmation=self.require_confirmation,
+        )
         announced_conflict = False
         try:
             while not self.stop_requested.is_set() and not self.stop_event.is_set():
@@ -95,7 +114,7 @@ class RelayRuntime:
                 try:
                     async with AsyncExitStack() as stack:
                         options = dict(max_size=MAX_MESSAGE_BYTES, ping_interval=20, ping_timeout=30,
-                                       close_timeout=1, compression=None, process_request=serve_demo,
+                                       close_timeout=1, compression=None, process_request=self._process_request,
                                        start_serving=False)
                         # Bind both before accepting clients. A failed IPv6 bind must release IPv4.
                         listeners = [await stack.enter_async_context(
@@ -110,6 +129,8 @@ class RelayRuntime:
                             await listener.start_serving()
                         self.server = listeners[0]
                         self._emit('ready', {'url': f'ws://{HOST}:{self.port}/'})
+                        for item in await asyncio.to_thread(self.relay.unconfirmed):
+                            self._emit('confirmation_pending', **item)
                         await self.stop_event.wait()
                     break
                 except OSError as exc:
@@ -203,7 +224,8 @@ class RelayRuntime:
         try:
             scope = collection_scope(credentials['key'])
             self._emit('cloud_log', {'message': f'Connecting echo3D receiver. Collection fingerprint {scope}.'})
-            kwargs = {'log': lambda text: self._emit('cloud_log', {'message': text})}
+            kwargs = {'log': lambda text: self._emit('cloud_log', {'message': text}),
+                      'pairing_token': self.pairing_token}
             if uploader is not None:
                 kwargs['uploader'] = uploader
             receiver = Receiver(ledger, scope, credentials, **kwargs)
@@ -262,6 +284,12 @@ class RelayRuntime:
         except Exception as exc:
             self._emit('cloud_log', {'message': f'echo3D receiver stop did not finish: {exc}'})
 
+    def decide_upload(self, delivery_id: str, confirmed: bool):
+        if not self.loop.is_running() or self.relay is None:
+            return
+        asyncio.run_coroutine_threadsafe(
+            self.relay.set_delivery_decision(delivery_id, confirmed), self.loop)
+
     def stop(self):
         if self.loop.is_running():
             self.stop_cloud(wait=True)
@@ -287,6 +315,8 @@ class App(BridgeWindow):
         self.connected = {"studio": False, "echo3d": False}
         self.demo_ready = False
         self._restarting = False
+        self._pending_confirmations: list[dict] = []
+        self._active_confirmation: dict | None = None
         self._update_checked = False
         self._update_seen = None
         self.updater = Updater(__version__, APP_DATA / 'updates',
@@ -373,6 +403,8 @@ class App(BridgeWindow):
                     self.show_result(event, payload)
                     self._log(payload.get('message') or payload.get('fileName', ''))
                     if payload.get('localPath'): self._log('Local file: ' + payload['localPath'])
+                elif event == 'confirmation_pending':
+                    self._enqueue_confirmation(payload)
                 elif event == "peer_disconnected":
                     self._log(f"{payload.get('role')} disconnected")
                 elif event == 'cloud_log':
@@ -458,6 +490,40 @@ class App(BridgeWindow):
 
     def _restart_for_update(self):
         self._restarting = True
+
+    def _enqueue_confirmation(self, item: dict):
+        delivery_id = item.get('deliveryId')
+        if not delivery_id:
+            return
+        if self._active_confirmation and self._active_confirmation.get('deliveryId') == delivery_id:
+            return
+        if any(entry.get('deliveryId') == delivery_id for entry in self._pending_confirmations):
+            return
+        self._pending_confirmations.append(item)
+        if self._active_confirmation is None:
+            self._advance_confirmation()
+
+    def _advance_confirmation(self):
+        self._active_confirmation = self._pending_confirmations.pop(0) if self._pending_confirmations else None
+        self.show_pending_confirmation(self._active_confirmation)
+        if self._active_confirmation is not None:
+            self._log(f"Awaiting upload confirmation: {self._active_confirmation.get('fileName', 'model.glb')}")
+
+    def _confirm_upload(self):
+        item = self._active_confirmation
+        if not item:
+            return
+        self.runtime.decide_upload(item['deliveryId'], True)
+        self._log(f"Confirmed upload: {item.get('fileName', 'model.glb')}")
+        self._advance_confirmation()
+
+    def _cancel_upload(self):
+        item = self._active_confirmation
+        if not item:
+            return
+        self.runtime.decide_upload(item['deliveryId'], False)
+        self._log(f"Cancelled upload: {item.get('fileName', 'model.glb')}")
+        self._advance_confirmation()
 
     def _set_peer(self, role: str, connected: bool):
         if self.connected[role] != connected:

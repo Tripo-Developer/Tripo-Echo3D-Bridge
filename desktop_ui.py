@@ -197,6 +197,20 @@ class BridgeWindow(ctk.CTk):
         self.transfer_hint = self._label(sides, 'Models are saved locally, even while echo3D is offline.',
                                          11, MUTED, wraplength=320, justify='left')
         self.transfer_hint.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        self.confirm_frame = ctk.CTkFrame(transfer, fg_color=FIELD_BACKGROUND, border_width=1,
+                                          border_color=FIELD_BORDER, corner_radius=6)
+        self.confirm_frame.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+        self.confirm_frame.grid_columnconfigure(0, weight=1)
+        self.confirm_label = self._label(self.confirm_frame, '', 12, TEXT, wraplength=300, justify='left')
+        self.confirm_label.grid(row=0, column=0, sticky='ew', padx=10, pady=(8, 6))
+        confirm_actions = ctk.CTkFrame(self.confirm_frame, fg_color='transparent')
+        confirm_actions.grid(row=1, column=0, sticky='e', padx=10, pady=(0, 8))
+        self.confirm_cancel_btn = self._button(confirm_actions, 'Cancel', self._cancel_upload, width=80)
+        self.confirm_cancel_btn.pack(side='left', padx=(0, 8))
+        self.confirm_upload_btn = self._button(confirm_actions, 'Upload to echo3D', self._confirm_upload,
+                                               primary=True, width=136)
+        self.confirm_upload_btn.pack(side='left')
+        self.confirm_frame.grid_remove()
         self._sync_transfer_rows()
 
         storage = self._section(root, 2)
@@ -775,3 +789,20 @@ class BridgeWindow(ctk.CTk):
                     else payload.get('message', 'Download needs attention'))
             self._set_progress_note(note, YELLOW if success else RED)
         self._sync_transfer_rows()
+
+    def _confirm_upload(self):
+        pass
+
+    def _cancel_upload(self):
+        pass
+
+    def show_pending_confirmation(self, item):
+        if not item:
+            self.confirm_label.configure(text='')
+            self.confirm_frame.grid_remove()
+            return
+        name = item.get('fileName') or 'model.glb'
+        size = int(item.get('size') or 0)
+        size_text = f'{size / (1024 * 1024):.1f} MB' if size >= 1024 * 1024 else f'{max(1, (size + 1023) // 1024)} KB'
+        self.confirm_label.configure(text=f'Confirm upload to echo3D: {name} ({size_text})')
+        self.confirm_frame.grid()

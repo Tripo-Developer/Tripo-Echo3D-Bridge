@@ -157,10 +157,12 @@ def collection_scope(key):
 
 
 class Receiver:
-    def __init__(self, ledger, scope, credentials=None, dry_run=False, uploader=upload, *, log=None):
+    def __init__(self, ledger, scope, credentials=None, dry_run=False, uploader=upload, *,
+                 log=None, pairing_token: str | None = None):
         self.ledger, self.scope, self.credentials = ledger, scope, credentials
         self.dry_run, self.uploader = dry_run, uploader
         self.log = log
+        self.pairing_token = pairing_token
         self.current = None
         self.task = None
 
@@ -263,7 +265,10 @@ class Receiver:
     async def run(self, url='ws://127.0.0.1:60710/echo3d'):
         try:
             async with connect(url, max_size=MAX_MESSAGE_BYTES, compression=None, proxy=None) as ws:
-                await self.send(ws, 'handshake', protocolVersion='1.1.0', clientName='echo3D cloud receiver')
+                handshake_payload = {'protocolVersion': '1.1.0', 'clientName': 'echo3D cloud receiver'}
+                if self.pairing_token is not None:
+                    handshake_payload['pairingToken'] = self.pairing_token
+                await self.send(ws, 'handshake', **handshake_payload)
                 msg, body = parse_message(await asyncio.wait_for(ws.recv(), 10))
                 if body or msg.get('type') != 'handshake_ack' or msg.get('payload', {}).get('success') is not True:
                     raise ValueError('Bridge handshake rejected; close the demo receiver first')
