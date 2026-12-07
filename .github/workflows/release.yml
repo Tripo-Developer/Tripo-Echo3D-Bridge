@@ -319,7 +319,7 @@ jobs:
               raise SystemExit("packaged app did not listen on 60710")
 
           async def main():
-              async with connect("ws://127.0.0.1:60710/", origin="null") as socket:
+              async with connect("ws://127.0.0.1:60710/", origin="https://studio.tripo3d.ai") as socket:
                   await socket.send(json.dumps({
                       "type": "handshake",
                       "payload": {
