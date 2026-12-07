@@ -202,7 +202,11 @@ def main():
     if args.output is None:
         parser.error("sign-manifest requires --output")
     check_source(tag)
-    signed = sign_manifest(manifest, os.environ.get("TRIPO_UPDATE_PRIVATE_KEY"), public_key)
+    signed = sign_manifest(
+        manifest,
+        os.environ.get("WIN_UPDATE_PRIVATE_KEY") or os.environ.get("TRIPO_UPDATE_PRIVATE_KEY"),
+        public_key,
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(signed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(args.output)

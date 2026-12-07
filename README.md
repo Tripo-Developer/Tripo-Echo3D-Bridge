@@ -93,7 +93,7 @@ Configure the following in GitHub Actions before publishing:
 
 | Purpose | Repository variables | Repository secrets |
 | --- | --- | --- |
-| Update manifest | `WIN_UPDATE_PUBLIC_KEY` | `TRIPO_UPDATE_PRIVATE_KEY` |
+| Update manifest | `WIN_UPDATE_PUBLIC_KEY` | `WIN_UPDATE_PRIVATE_KEY` |
 | Windows Authenticode | `AZURE_SIGNING_CLIENT_ID`, `AZURE_SIGNING_TENANT_ID`, `AZURE_SIGNING_SUBSCRIPTION_ID`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`, `TRIPO_WINDOWS_SIGNER_SUBJECT` | |
 | macOS signing and notarization | | `APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID` |
 

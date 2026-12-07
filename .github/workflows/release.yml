@@ -399,7 +399,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.WIN_UPDATE_PUBLIC_KEY }}
-          TRIPO_UPDATE_PRIVATE_KEY: ${{ secrets.TRIPO_UPDATE_PRIVATE_KEY }}
+          TRIPO_UPDATE_PRIVATE_KEY: ${{ secrets.WIN_UPDATE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           archive="Tripo3d_echo3d_Bridge-${RELEASE_TAG}.zip"
