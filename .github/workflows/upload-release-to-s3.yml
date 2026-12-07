@@ -85,7 +85,7 @@ jobs:
       - name: Verify signed manifest and packages
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
-          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.WIN_TRIPO_UPDATE_PUBLIC_KEY }}
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.WIN_UPDATE_PUBLIC_KEY }}
           ZIP_NAME: ${{ steps.package_name.outputs.zip_name }}
           MAC_ZIP: ${{ steps.mac_package.outputs.zip_name }}
         run: |
