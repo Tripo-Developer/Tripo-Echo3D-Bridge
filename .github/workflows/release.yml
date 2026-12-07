@@ -53,7 +53,7 @@ jobs:
           python-version: "3.11"
       - name: Install manifest signing dependency and validate public key
         env:
-          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.WIN_TRIPO_UPDATE_PUBLIC_KEY }}
         run: |
           python -m pip install 'cryptography>=44,<51'
           python .github/scripts/release_package.py public-key --output "$RUNNER_TEMP/update_public_key.hex"
@@ -136,7 +136,7 @@ jobs:
       - name: Build executable
         shell: pwsh
         env:
-          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.WIN_TRIPO_UPDATE_PUBLIC_KEY }}
         run: ./build.ps1
       - name: Check Azure Artifact Signing config
         id: azure_signing
@@ -223,7 +223,6 @@ jobs:
         run: test "$(uname -m)" = "arm64"
       - name: Build app and disk image
         env:
-          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -399,7 +398,7 @@ jobs:
       - name: Sign Windows update manifest
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.TRIPO_UPDATE_PUBLIC_KEY }}
+          TRIPO_UPDATE_PUBLIC_KEY: ${{ vars.WIN_TRIPO_UPDATE_PUBLIC_KEY }}
           TRIPO_UPDATE_PRIVATE_KEY: ${{ secrets.TRIPO_UPDATE_PRIVATE_KEY }}
         run: |
           set -euo pipefail

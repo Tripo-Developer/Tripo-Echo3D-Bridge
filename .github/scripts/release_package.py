@@ -163,7 +163,7 @@ def main():
     if args.command == "public-key":
         if args.output is None:
             parser.error("public-key requires --output")
-        key = os.environ.get("TRIPO_UPDATE_PUBLIC_KEY")
+        key = os.environ.get("WIN_TRIPO_UPDATE_PUBLIC_KEY") or os.environ.get("TRIPO_UPDATE_PUBLIC_KEY")
         public_key_from_hex(key)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(key.lower() + "\n", encoding="ascii")
@@ -185,7 +185,9 @@ def main():
         return
     if not (args.archive and args.url):
         parser.error(f"{args.command} requires --archive and --url")
-    public_key = public_key_from_hex(os.environ.get("TRIPO_UPDATE_PUBLIC_KEY"))
+    public_key = public_key_from_hex(
+        os.environ.get("WIN_TRIPO_UPDATE_PUBLIC_KEY") or os.environ.get("TRIPO_UPDATE_PUBLIC_KEY")
+    )
     manifest = manifest_for(args.archive, tag, args.url)
     if args.command == "verify-manifest":
         if args.manifest is None:

@@ -8,6 +8,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 & $python -m pip install --disable-pip-version-check -q 'pyinstaller>=6,<7'
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller installation failed.' }
 $updateArgs = @()
+if ($env:WIN_TRIPO_UPDATE_PUBLIC_KEY -and -not $env:TRIPO_UPDATE_PUBLIC_KEY) {
+    $env:TRIPO_UPDATE_PUBLIC_KEY = $env:WIN_TRIPO_UPDATE_PUBLIC_KEY
+}
 if ($env:TRIPO_UPDATE_PUBLIC_KEY) {
     $keyPath = Join-Path $root 'build\update_public_key.hex'
     & $python (Join-Path $root '.github\scripts\release_package.py') public-key --output $keyPath
