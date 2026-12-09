@@ -3,6 +3,7 @@
 One Blender-style panel: the same tokens, artwork, and icons as the Blender and
 Substance Painter bridges. The Studio → bridge → echo3D diagram stays.
 """
+import ctypes
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -30,9 +31,56 @@ FIELD_BORDER = '#38383e'
 
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 ASSET_DIR = ROOT / 'assets' / 'bridge_ui'
+APP_USER_MODEL_ID = 'Tripo3D.Echo3DBridge'
+
+
+def _set_windows_app_id():
+    if sys.platform != 'win32':
+        return
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except (AttributeError, OSError):
+        pass
 
 
 class BridgeWindow(ctk.CTk):
+    def __init__(self, *args, **kwargs):
+        _set_windows_app_id()
+        self._win_icons = []
+        super().__init__(*args, **kwargs)
+
+    def _apply_windows_icon(self, icon_path: Path):
+        self.iconbitmap(default=str(icon_path))
+        try:
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            load_image = user32.LoadImageW
+            load_image.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                                   ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            load_image.restype = wintypes.HANDLE
+            send_msg = user32.SendMessageW
+            send_msg.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+            send_msg.restype = ctypes.c_void_p
+            get_parent = user32.GetParent
+            get_parent.argtypes = [wintypes.HWND]
+            get_parent.restype = wintypes.HWND
+
+            hwnd = get_parent(self.winfo_id()) or self.winfo_id()
+            sm_cxsmicon = user32.GetSystemMetrics(49) or 16
+            sm_cysmicon = user32.GetSystemMetrics(50) or 16
+            # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x0010, WM_SETICON = 0x0080
+            small = load_image(None, str(icon_path), 1, sm_cxsmicon, sm_cysmicon, 0x0010)
+            big = load_image(None, str(icon_path), 1, 256, 256, 0x0010)
+            if small:
+                self._win_icons.append(small)
+                send_msg(hwnd, 0x0080, 0, small)
+            if big:
+                self._win_icons.append(big)
+                send_msg(hwnd, 0x0080, 1, big)
+        except (AttributeError, OSError, tk.TclError):
+            pass
+
     def _image(self, filename, size):
         # Tkinter only keeps alpha for RGBA. LA loses it on resize, so
         # transparent pixels become a black square and the strokes blur.
@@ -105,9 +153,6 @@ class BridgeWindow(ctk.CTk):
         # Short minimum so the panel can be resized down. Width stays a narrow column.
         self.minsize(380, 320)
         self.maxsize(480, 1600)
-        icon = ROOT / 'assets' / 'bridge.ico'
-        if sys.platform == 'win32' and icon.exists():
-            self.iconbitmap(str(icon))
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
         root = self._mount_scroll()
@@ -315,6 +360,9 @@ class BridgeWindow(ctk.CTk):
         self.update_btn.grid(row=0, column=3, sticky='e')
         self._update_signature = None
         self._fit_opening_window()
+        icon = ROOT / 'assets' / 'bridge.ico'
+        if sys.platform == 'win32' and icon.exists():
+            self._apply_windows_icon(icon)
         self.after_idle(self._sync_scroll)
 
     def _mount_scroll(self):
@@ -453,6 +501,17 @@ class BridgeWindow(ctk.CTk):
             except tk.TclError:
                 pass
         super().destroy()
+        if sys.platform == 'win32' and getattr(self, '_win_icons', None):
+            try:
+                from ctypes import wintypes
+                destroy_icon = ctypes.windll.user32.DestroyIcon
+                destroy_icon.argtypes = [wintypes.HICON]
+                destroy_icon.restype = wintypes.BOOL
+                for handle in self._win_icons:
+                    destroy_icon(handle)
+            except (AttributeError, OSError):
+                pass
+            self._win_icons.clear()
 
     def _on_update(self):
         """BridgeWindow has no updater. App replaces this."""
