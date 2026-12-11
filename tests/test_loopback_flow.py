@@ -20,11 +20,17 @@ except ImportError:
 
 class LoopbackFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_original_queue_flow_error_then_success_real_sockets(self):
-        requests=[]
+        requests=[];auth_headers=[];token_requests=[]
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args):pass
             def do_POST(self):
-                requests.append(self.rfile.read(int(self.headers['Content-Length'])))
+                data=self.rfile.read(int(self.headers['Content-Length']))
+                if self.path=='/oauth/token':
+                    token_requests.append((self.headers.get('Authorization'),data))
+                    body=json.dumps({'access_token':'loopback-token','token_type':'Bearer','expires_in':3600}).encode()
+                    self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+                    return
+                requests.append(data);auth_headers.append(self.headers.get('Authorization'))
                 status=400 if len(requests)==1 else 200
                 body=json.dumps({'error':'Duplicate content','key':'secret-test'} if status==400 else {'id':'loopback-accepted'}).encode()
                 self.send_response(status);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
@@ -46,8 +52,12 @@ class LoopbackFlowTest(unittest.IsolatedAsyncioTestCase):
                 output=io.StringIO()
                 task=None
                 try:
-                    with patch.object(cr,'API_URL','http://127.0.0.1:'+str(http.server_port)+'/upload'),contextlib.redirect_stdout(output):
-                        task=asyncio.create_task(cr.Receiver(ledger,'scope',{'key':'secret-test'}).run(url))
+                    credentials={'key':'secret-test','clientId':'loop-client','clientSecret':'loop-client-secret'}
+                    with patch.object(cr,'API_URL','http://127.0.0.1:'+str(http.server_port)+'/upload'),\
+                            patch.object(cr,'TOKEN_URL','http://127.0.0.1:'+str(http.server_port)+'/oauth/token'),\
+                            contextlib.redirect_stdout(output):
+                        cr.forget_tokens()
+                        task=asyncio.create_task(cr.Receiver(ledger,'scope',credentials).run(url))
                         for _ in range(400):
                             if any(json.loads(m.read_text())['delivered'] for m in metas):break
                             await asyncio.sleep(.01)
@@ -59,6 +69,14 @@ class LoopbackFlowTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(sorted(ledger.get('scope',str(i))[1] for i in range(2)),['accepted','uncertain'])
                     self.assertEqual([ledger.get('scope',str(i))[2] for i in range(2) if ledger.get('scope',str(i))[1]=='accepted'],['loopback-accepted'])
                     self.assertEqual(len(requests),2)
+                    # Both uploads carry the bearer token; the token was requested once with Basic auth.
+                    self.assertEqual(auth_headers,['Bearer loopback-token']*2)
+                    self.assertEqual(len(token_requests),1)
+                    self.assertTrue(token_requests[0][0].startswith('Basic '))
+                    self.assertEqual(token_requests[0][1],b'grant_type=client_credentials')
+                    self.assertTrue(all(b'loop-client-secret' not in body and b'loopback-token' not in body for body in requests))
+                    self.assertNotIn('loop-client-secret',output.getvalue())
+                    self.assertNotIn('loopback-token',output.getvalue())
                     self.assertIn('Duplicate content',output.getvalue())
                     self.assertNotIn('secret-test',output.getvalue())
                     # The Bridge panel/log line is the emitted delivery event message.

@@ -150,6 +150,38 @@ class RuntimeTests(unittest.TestCase):
             finally:
                 runtime.stop()
 
+    def test_failed_credential_verification_never_connects_receiver(self):
+        from cloud_receiver import CredentialVerificationError
+        probe = socket.socket()
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        with tempfile.TemporaryDirectory() as folder:
+            events = queue.Queue()
+            runtime = RelayRuntime(events, Path(folder) / 'inbox', port=port, retry_interval=.05)
+            runtime.start()
+            try:
+                self.wait_event(events, 'ready')
+
+                def reject(_creds):
+                    raise CredentialVerificationError(
+                        'bad credentials', ('key', 'clientId', 'clientSecret'), ui_message='填写错误'
+                    )
+
+                self.assertTrue(runtime.start_cloud(
+                    {'key': 'bad', 'clientId': 'bad', 'clientSecret': 'bad'},
+                    ledger_path=Path(folder) / 'receipts.sqlite3', validator=reject))
+                failure = self.wait_event(events, 'cloud_auth_failed')
+                self.assertEqual(failure['fields'], ['key', 'clientId', 'clientSecret'])
+                self.assertEqual(failure['ui_message'], '填写错误')
+                self.assertFalse(runtime.cloud_active())
+                while not events.empty():
+                    ev, payload = events.get_nowait()
+                    if ev == 'connections':
+                        self.assertFalse(payload.get('echo3dConnected'))
+            finally:
+                runtime.stop()
+
     def test_access_denied_is_fatal_not_occupancy(self):
         self.assertTrue(is_port_in_use(OSError(10048, 'busy')))
         self.assertTrue(is_port_in_use(OSError(errno.EADDRINUSE, 'busy')))

@@ -4,13 +4,17 @@ import tempfile
 import unittest
 from pathlib import Path
 import httpx
-from cloud_receiver import upload, UploadUncertain, safe_error_detail, bridge_failure_message
+from cloud_receiver import upload, UploadUncertain, safe_error_detail, bridge_failure_message, forget_tokens
 try:
-    from test_cloud_receiver import glb
+    from test_cloud_receiver import CREDS, glb, oauth
 except ImportError:
-    from tests.test_cloud_receiver import glb
+    from tests.test_cloud_receiver import CREDS, glb, oauth
 
 class ErrorDetailTests(unittest.TestCase):
+    def setUp(self):
+        forget_tokens()
+    def tearDown(self):
+        forget_tokens()
     def test_json_error_retains_useful_detail(self):
         raw = b'{"error":"Duplicate content", "message":"This model already exists"}'
         self.assertIn('Duplicate content', safe_error_detail(raw, {}))
@@ -33,10 +37,11 @@ class ErrorDetailTests(unittest.TestCase):
                 calls.append(request)
                 return httpx.Response(400,json={'error':'Duplicate content','key':'private-collection'})
             with self.assertRaises(UploadUncertain) as caught:
-                upload(p,'a.glb',{'key':'private-collection'},httpx.MockTransport(handler))
+                upload(p,'a.glb',dict(CREDS,key='private-collection'),oauth(handler))
             self.assertIn('HTTP 400',str(caught.exception))
             self.assertIn('Duplicate content',str(caught.exception))
             self.assertNotIn('private-collection',str(caught.exception))
+            self.assertNotIn(CREDS['clientSecret'],str(caught.exception))
             self.assertEqual(len(calls),1)
     def test_bridge_failure_message_keeps_detail_bounded_single_line(self):
         text = bridge_failure_message(UploadUncertain('HTTP 400; echo3D: {"error": "Duplicate content"}; inspect the collection before retrying'))
@@ -52,4 +57,4 @@ class ErrorDetailTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'a.glb';p.write_bytes(glb())
             with self.assertRaisesRegex(UploadUncertain,'Collection requires metadata'):
-                upload(p,'a.glb',{},httpx.MockTransport(lambda r:httpx.Response(200,json={'error':'Collection requires metadata'})))
+                upload(p,'a.glb',dict(CREDS),oauth(lambda r:httpx.Response(200,json={'error':'Collection requires metadata'})))
