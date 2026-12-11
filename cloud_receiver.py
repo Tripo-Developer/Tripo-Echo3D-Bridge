@@ -12,6 +12,8 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import threading
+import time
 from urllib.parse import quote, quote_plus
 from pathlib import Path
 
@@ -22,10 +24,35 @@ from echo3d_bridge.server import parse_message, MAX_MESSAGE_BYTES, MAX_FILE_BYTE
 from echo3d_bridge.settings import APP_DATA
 
 API_URL = 'https://api.echo3D.com/upload'
+TOKEN_URL = 'https://api.echo3D.com/oauth/token'
+QUERY_URL = 'https://api.echo3D.com/query'
+# Only these credentials go into the upload form / collection query. clientId / clientSecret are sent to TOKEN_URL and nowhere else.
+FORM_CREDENTIALS = ('key', 'secKey')
+MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
+MAX_VERIFY_SAMPLE_BYTES = 16 * 1024
+UPLOAD_TIMEOUT = 1800  # 30 minutes for large (up to 256 MiB) cross-border GLB uploads
+TOKEN_REFRESH_MARGIN = 60  # seconds before expiry after which a cached access token is not reused
+
+_token_lock = threading.Lock()
+_token_cache = {}  # sha256(clientId, clientSecret) -> (access_token, time.monotonic() deadline); memory only
 
 
 class UploadUncertain(Exception):
     pass
+
+
+class UploadRejected(Exception):
+    """echo3D refused the request on authentication before processing anything, so a retry is safe."""
+
+
+class CredentialVerificationError(UploadRejected):
+    """Pre-connect credential check failed; fields identifies which form inputs were rejected."""
+
+    def __init__(self, message: str, fields: tuple[str, ...] = (), *, ui_message: str = ''):
+        super().__init__(message)
+        self.fields = tuple(fields)
+        self.ui_message = ui_message or message
 
 
 class Ledger:
@@ -43,6 +70,10 @@ class Ledger:
     def set(self, scope, delivery, sha, state, entry=''):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO receipts VALUES (?,?,?,?,?)', (scope, delivery, sha, state, entry))
+
+    def delete_uncertain(self, scope, delivery):
+        with self.db:
+            self.db.execute("DELETE FROM receipts WHERE scope=? AND delivery=? AND state='uncertain'", (scope, delivery))
 
     def close(self):
         if self.db is not None:
@@ -118,38 +149,255 @@ def bridge_failure_message(exc, limit=900):
     return text[:limit] + (' [truncated]' if len(text) > limit else '')
 
 
+def _read_body(response, limit, error, message):
+    body = bytearray()
+    for part in response.iter_bytes():
+        body.extend(part)
+        if len(body) > limit:
+            raise error(message)
+    return bytes(body)
+
+
+def _token_cache_id(credentials):
+    return hashlib.sha256(f"{credentials['clientId']}\0{credentials['clientSecret']}".encode()).hexdigest()
+
+
+def forget_tokens():
+    """Drop every cached access token, e.g. when the receiver disconnects."""
+    with _token_lock:
+        _token_cache.clear()
+
+
+def _forget_token(credentials):
+    with _token_lock:
+        _token_cache.pop(_token_cache_id(credentials), None)
+
+
+def get_access_token(credentials, transport=None, *, refresh=False):
+    """Return (access_token, freshly_fetched) using the OAuth 2.0 client credentials flow.
+
+    Tokens last about an hour and have no refresh token, so one is reused from memory until shortly before it
+    expires. Neither the client secret nor a token is ever written to disk.
+    """
+    client_id, client_secret = credentials.get('clientId'), credentials.get('clientSecret')
+    if not client_id or not client_secret:
+        raise UploadRejected('echo3D now requires an OAuth API client: enter its Client ID and Client secret '
+                             '(echo3D console, Collections & Sharing > Security > API clients)')
+    cache_id = _token_cache_id(credentials)
+    with _token_lock:
+        cached = _token_cache.get(cache_id)
+        if cached and not refresh and time.monotonic() < cached[1]:
+            return cached[0], False
+        _token_cache.pop(cache_id, None)
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=15), follow_redirects=False,
+                          trust_env=False, transport=transport) as client:
+            with client.stream('POST', TOKEN_URL, data={'grant_type': 'client_credentials'},
+                               auth=(client_id, client_secret)) as response:
+                body = _read_body(response, MAX_TOKEN_RESPONSE_BYTES, UploadRejected,
+                                  'echo3D token response exceeded safety limit')
+                status = response.status_code
+    except httpx.HTTPError:
+        raise UploadRejected('Could not reach echo3D to get an access token; check the network') from None
+    if status != 200:
+        hint = '; check the Client ID and Client secret' if status in (400, 401) else ''
+        raise UploadRejected(f'echo3D refused the API client (HTTP {status}; echo3D: {safe_error_detail(body, credentials)}){hint}')
+    try:
+        obj = json.loads(body)
+    except (ValueError, UnicodeError):
+        obj = None
+    token = obj.get('access_token') if isinstance(obj, dict) else None
+    token_type = obj.get('token_type', 'Bearer') if isinstance(obj, dict) else None
+    # Bearer token characters only: nothing that could break out of the Authorization header.
+    if (not isinstance(token, str) or len(token) > 4096 or not re.fullmatch(r'[A-Za-z0-9\-._~+/]+=*', token)
+            or not isinstance(token_type, str) or token_type.lower() != 'bearer'):
+        raise UploadRejected('echo3D did not return a usable access token')
+    expires_in = obj.get('expires_in')
+    lifetime = expires_in - TOKEN_REFRESH_MARGIN if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool) else 0
+    if lifetime > 0:
+        with _token_lock:
+            _token_cache[cache_id] = (token, time.monotonic() + lifetime)
+    return token, True
+
+
+def _read_sample(response, limit):
+    sample = bytearray()
+    truncated = False
+    for part in response.iter_bytes():
+        remaining = limit - len(sample)
+        if len(part) > remaining:
+            sample.extend(part[:remaining])
+            truncated = True
+            break
+        sample.extend(part)
+    return bytes(sample), truncated
+
+
+def _collection_exists_unauthenticated(key, transport=None):
+    """Return False only when echo3D explicitly reports HTTP 404 for the collection key."""
+    if not key:
+        return False
+    try:
+        with httpx.Client(timeout=httpx.Timeout(10, connect=8), follow_redirects=False,
+                          trust_env=False, transport=transport) as client:
+            with client.stream('GET', QUERY_URL, params={'key': key}) as response:
+                _read_sample(response, 512)
+                return response.status_code != 404
+    except httpx.HTTPError:
+        return True
+
+
+def verify_credentials(credentials, transport=None):
+    """Verify API client ID/secret AND target Collection key (plus optional Security key) against echo3D before connecting."""
+    missing = tuple(name for name in ('key', 'clientId', 'clientSecret') if not (credentials or {}).get(name))
+    if missing:
+        raise CredentialVerificationError(
+            'Collection key, API client ID and API client secret are required',
+            missing,
+            ui_message='请填写标红的必填项',
+        )
+    try:
+        token, _fresh = get_access_token(credentials, transport, refresh=True)
+    except UploadRejected as exc:
+        text = str(exc)
+        if 'Could not reach echo3D' in text:
+            raise CredentialVerificationError(
+                text, (), ui_message='无法连接 echo3D 验证密钥，请检查网络后重试'
+            ) from None
+        bad_fields = ['clientId', 'clientSecret']
+        if not _collection_exists_unauthenticated(credentials['key'], transport):
+            bad_fields.insert(0, 'key')
+            ui_msg = '填写错误：Collection key、API client ID 或 API client secret 无效'
+        else:
+            ui_msg = '填写错误：API client ID 或 API client secret 无效'
+        raise CredentialVerificationError(text, tuple(bad_fields), ui_message=ui_msg) from None
+
+    params = {name: credentials[name] for name in FORM_CREDENTIALS if credentials.get(name)}
+    try:
+        with httpx.Client(timeout=httpx.Timeout(20, connect=15), follow_redirects=False,
+                          trust_env=False, transport=transport) as client:
+            with client.stream('GET', QUERY_URL, params=params,
+                               headers={'Authorization': f'Bearer {token}'}) as response:
+                status = response.status_code
+                sample, truncated = _read_sample(response, MAX_VERIFY_SAMPLE_BYTES)
+    except httpx.HTTPError:
+        raise CredentialVerificationError(
+            'Could not reach echo3D to verify the collection; check the network',
+            (),
+            ui_message='无法连接 echo3D 验证 Collection key，请检查网络后重试',
+        ) from None
+
+    shown = dict(credentials, accessToken=token)
+    if status == 200:
+        stripped = sample.lstrip()
+        if truncated:
+            if stripped.startswith(b'{') and (b'"apiKey"' in sample or b'"db"' in sample):
+                return True
+        else:
+            try:
+                obj = json.loads(sample)
+            except (ValueError, UnicodeError):
+                obj = None
+            if isinstance(obj, dict) and not obj.get('error') and ('apiKey' in obj or 'db' in obj):
+                return True
+        raise CredentialVerificationError(
+            f'Unexpected collection response from echo3D: {safe_error_detail(sample, shown)}',
+            ('key',),
+            ui_message='填写错误：Collection key 验证未通过',
+        )
+
+    detail = safe_error_detail(sample, shown)
+    if status == 404:
+        raise CredentialVerificationError(
+            f'Collection not found (HTTP 404; echo3D: {detail})',
+            ('key',),
+            ui_message='填写错误：Collection key 无效（未找到该 Collection）',
+        )
+    if status in (400, 401, 403):
+        lower = sample.decode('utf-8', 'replace').lower()
+        if 'seckey' in lower or 'security key' in lower or 'secret key' in lower:
+            fields = ('secKey',)
+            ui_msg = '填写错误：Security key 无效，或该 Collection 开启了 Security key'
+        elif credentials.get('secKey'):
+            fields = ('key', 'secKey')
+            ui_msg = '填写错误：Collection key 或 Security key 无效'
+        else:
+            fields = ('key',)
+            ui_msg = '填写错误：Collection key 无效，或当前 API client 无权访问该 Collection'
+        raise CredentialVerificationError(
+            f'echo3D rejected collection access (HTTP {status}; echo3D: {detail})',
+            fields,
+            ui_message=ui_msg,
+        )
+    raise CredentialVerificationError(
+        f'echo3D collection check failed (HTTP {status}; echo3D: {detail})',
+        (),
+        ui_message=f'echo3D 服务响应异常（HTTP {status}），请稍后重试',
+    )
+
+
+def _is_token_rejection(status, challenge, body):
+    """401 from a bearer-protected endpoint: the token was missing, invalid or expired. Nothing was processed."""
+    if status != 401:
+        return False
+    if 'bearer' in challenge.lower():
+        return True
+    try:
+        obj = json.loads(body)
+    except (ValueError, UnicodeError):
+        return False
+    return isinstance(obj, dict) and obj.get('error') == 'invalid_token'
+
+
+def _post_upload(path, safe_name, fields, token, transport):
+    with httpx.Client(timeout=httpx.Timeout(UPLOAD_TIMEOUT, connect=30), follow_redirects=False,
+                      trust_env=False, transport=transport) as client, path.open('rb') as model:
+        with client.stream('POST', API_URL, data=fields, headers={'Authorization': f'Bearer {token}'},
+                           files={'file': (safe_name, model, 'model/gltf-binary')}) as response:
+            body = _read_body(response, MAX_RESPONSE_BYTES, UploadUncertain, 'Response exceeded safety limit')
+            return response.status_code, response.headers.get('www-authenticate', ''), body
+
+
 def upload(path, name, credentials, transport=None):
-    """Fixed HTTPS destination, no redirects, no automatic POST retry, bounded response."""
-    fields = dict(credentials, target_type='2', noProcessingWait='true', allowDuplicate='false')
+    """Fixed HTTPS destinations, no redirects, bounded responses, OAuth bearer authentication.
+
+    The upload POST is repeated at most once, and only when echo3D rejected a cached access token before
+    processing the request (documented 401 invalid_token); a freshly issued token is never retried.
+    """
+    fields = {name_: credentials[name_] for name_ in FORM_CREDENTIALS if credentials.get(name_)}
+    fields.update(target_type='2', noProcessingWait='true', allowDuplicate='false')
     safe_name = re.sub(r'[^\w. -]', '_', name).lstrip(' .')[:160] or 'model.glb'
     if not safe_name.lower().endswith('.glb'):
         safe_name += '.glb'
+    token, fresh = get_access_token(credentials, transport)
     try:
-        # Do not trust environment proxies with authentication keys.
-        with httpx.Client(timeout=httpx.Timeout(240, connect=15), follow_redirects=False,
-                          trust_env=False, transport=transport) as client, path.open('rb') as model:
-            with client.stream('POST', API_URL, data=fields,
-                               files={'file': (safe_name, model, 'model/gltf-binary')}) as response:
-                body = bytearray()
-                for part in response.iter_bytes():
-                    body.extend(part)
-                    if len(body) > 1024 * 1024:
-                        raise UploadUncertain('Response exceeded safety limit')
-                # Show actual server diagnostics with reflected credentials redacted.
-                if response.status_code != 200:
-                    raise UploadUncertain(f'HTTP {response.status_code}; echo3D: {safe_error_detail(bytes(body), credentials)}; inspect the collection before retrying')
-                try:
-                    obj = json.loads(body)
-                except (ValueError, UnicodeError):
-                    raise UploadUncertain(f'No structured asset receipt; echo3D: {safe_error_detail(bytes(body), credentials)}; inspect the collection before retrying') from None
-                if (not isinstance(obj, dict) or obj.get('error') or
-                        not isinstance(obj.get('id'), str) or
-                        not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', obj['id'])):
-                    raise UploadUncertain(f'Response did not include an asset id; echo3D: {safe_error_detail(bytes(body), credentials)}; inspect the collection before retrying')
-                # This proves acceptance, not completed processing, per noProcessingWait.
-                return obj['id']
+        while True:
+            status, challenge, body = _post_upload(path, safe_name, fields, token, transport)
+            if not _is_token_rejection(status, challenge, body):
+                break
+            _forget_token(credentials)
+            if fresh:
+                raise UploadRejected(f'echo3D rejected the access token (HTTP {status}; echo3D: '
+                                     f'{safe_error_detail(body, dict(credentials, accessToken=token))}); '
+                                     'check the API client Client ID and Client secret')
+            token, fresh = get_access_token(credentials, transport, refresh=True)
     except httpx.HTTPError:
+        # Do not trust environment proxies with authentication keys; the request may have been accepted.
         raise UploadUncertain('Network failure; the server may have accepted the upload. Inspect the collection before retrying') from None
+    shown = dict(credentials, accessToken=token)
+    # Show actual server diagnostics with reflected credentials redacted.
+    if status != 200:
+        raise UploadUncertain(f'HTTP {status}; echo3D: {safe_error_detail(body, shown)}; inspect the collection before retrying')
+    try:
+        obj = json.loads(body)
+    except (ValueError, UnicodeError):
+        raise UploadUncertain(f'No structured asset receipt; echo3D: {safe_error_detail(body, shown)}; inspect the collection before retrying') from None
+    if (not isinstance(obj, dict) or obj.get('error') or
+            not isinstance(obj.get('id'), str) or
+            not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', obj['id'])):
+        raise UploadUncertain(f'Response did not include an asset id; echo3D: {safe_error_detail(body, shown)}; inspect the collection before retrying')
+    # This proves acceptance, not completed processing, per noProcessingWait.
+    return obj['id']
 
 
 def collection_scope(key):
@@ -206,7 +454,10 @@ class Receiver:
                             entryId=entry, message='echo3D accepted the asset; processing may still be pending')
         except ConnectionClosed:
             self._say('Bridge disconnected. Any accepted receipt is retained; reconnect to acknowledge without re-uploading.')
-        except (ValueError, OSError, UploadUncertain) as exc:
+        except (ValueError, OSError, UploadUncertain, UploadRejected) as exc:
+            if isinstance(exc, UploadRejected):
+                # Refused on authentication before echo3D processed anything: allow a clean retry.
+                self.ledger.delete_uncertain(self.scope, delivery)
             self._say(f'NOT CONFIRMED: {exc}')
             try:
                 await self.send(ws, 'import_complete', fileId=delivery, success=False, message=bridge_failure_message(exc))
@@ -282,6 +533,7 @@ class Receiver:
             elif self.task:
                 await self.task
             self.cleanup()
+            forget_tokens()
 
 
 def main():
@@ -321,18 +573,19 @@ def main():
                 parser.error('Live mode requires an interactive terminal for hidden credential prompts')
             print('Use a TEST collection. Every queued and new bridge model will upload until you stop.\nUploads use your collection storage/processing allowance. No credentials are saved.')
             key = getpass.getpass('Target collection key (hidden): ').strip()
-            email = input('echo3D account email: ').strip()
-            user_key = getpass.getpass('echo3D User Authentication Key (hidden): ').strip()
+            client_id = getpass.getpass('echo3D API client ID (hidden): ').strip()
+            client_secret = getpass.getpass('echo3D API client secret (hidden): ').strip()
             sec_key = getpass.getpass('Collection Security Key, if enabled (hidden; otherwise Enter): ').strip()
-            if not key or not email or not user_key:
-                parser.error('Collection key, email and User Authentication Key are required')
+            if not key or not client_id or not client_secret:
+                parser.error('Collection key, API client ID and API client secret are required')
             if input('Type UPLOAD to authorize this local session: ').strip() != 'UPLOAD':
                 return
-            credentials = dict(key=key, email=email, userKey=user_key)
+            credentials = dict(key=key, clientId=client_id, clientSecret=client_secret)
             if sec_key:
                 credentials['secKey'] = sec_key
             scope = collection_scope(key)
             print(f'Target collection fingerprint: {scope}')
+            verify_credentials(credentials)
         asyncio.run(Receiver(ledger, scope, credentials, args.dry_run).run())
     finally:
         ledger.close()

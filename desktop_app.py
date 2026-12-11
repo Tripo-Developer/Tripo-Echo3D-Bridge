@@ -18,11 +18,19 @@ from datetime import datetime
 from tkinter import filedialog, messagebox
 from desktop_ui import GREEN, MUTED, RED, TEXT, BridgeWindow
 
-from cloud_receiver import Ledger, Receiver, collection_scope
+from cloud_receiver import CredentialVerificationError, Ledger, Receiver, collection_scope, forget_tokens, verify_credentials
 from echo3d_bridge import __version__
 from echo3d_bridge.auto_update import Updater, packaged_executable, update_display
 from echo3d_bridge.server import Relay, serve, PORT, MAX_MESSAGE_BYTES, DEFAULT_INBOX, is_allowed_origin
-from echo3d_bridge.settings import APP_DATA, clear_cached_transfers, load_inbox, save_inbox, validate_inbox
+from echo3d_bridge.settings import (
+    APP_DATA,
+    clear_cached_transfers,
+    load_credentials,
+    load_inbox,
+    save_credentials,
+    save_inbox,
+    validate_inbox,
+)
 
 HOST = "127.0.0.1"
 STUDIO_URL = "https://studio.tripo3d.ai/workspace/generate"
@@ -57,7 +65,7 @@ def serve_demo(connection, request):
 class RelayRuntime:
     def __init__(self, events: queue.Queue[tuple[str, dict]], inbox: Path,
                  *, port: int = PORT, retry_interval: float = 3.0,
-                 pairing_token: str | None = None, require_confirmation: bool = True):
+                 pairing_token: str | None = None, require_confirmation: bool = False):
         self.events, self.loop = events, asyncio.new_event_loop()
         self.inbox = inbox
         self.port = port
@@ -194,11 +202,13 @@ class RelayRuntime:
         with self._cloud_lock:
             return self._cloud_starting or (self._cloud_task is not None and not self._cloud_task.done())
 
-    def start_cloud(self, credentials, *, ledger_path=None, uploader=None):
-        """Connect the upload receiver to this bridge. Credentials stay in memory only."""
+    def start_cloud(self, credentials, *, ledger_path=None, uploader=None, validator=None):
+        """Verify credentials against echo3D, then connect the upload receiver. Credentials stay in memory only."""
         if not self.loop.is_running():
             self._emit('cloud_error', {'message': 'Bridge is not running.'})
             return False
+        if validator is None and uploader is None:
+            validator = verify_credentials
         with self._cloud_lock:
             if self._cloud_starting or (self._cloud_task is not None and not self._cloud_task.done()):
                 return False
@@ -206,20 +216,52 @@ class RelayRuntime:
             self._cloud_starting = True
         try:
             asyncio.run_coroutine_threadsafe(
-                self._launch_cloud(credentials, ledger_path, uploader), self.loop)
+                self._launch_cloud(credentials, ledger_path, uploader, validator), self.loop)
         except Exception:
             with self._cloud_lock:
                 self._cloud_starting = False
             raise
         return True
 
-    async def _launch_cloud(self, credentials, ledger_path, uploader):
+    async def _launch_cloud(self, credentials, ledger_path, uploader, validator):
         with self._cloud_lock:
             stopped = self._cloud_stop
         if stopped:
             with self._cloud_lock:
                 self._cloud_starting = False
             return
+        if validator is not None:
+            self._emit('cloud_verifying', {})
+            try:
+                await asyncio.to_thread(validator, credentials)
+            except CredentialVerificationError as exc:
+                with self._cloud_lock:
+                    self._cloud_starting = False
+                forget_tokens()
+                self._emit('cloud_auth_failed', {
+                    'message': str(exc),
+                    'ui_message': exc.ui_message,
+                    'fields': list(exc.fields),
+                })
+                return
+            except Exception as exc:
+                with self._cloud_lock:
+                    self._cloud_starting = False
+                forget_tokens()
+                self._emit('cloud_auth_failed', {
+                    'message': str(exc),
+                    'ui_message': str(exc),
+                    'fields': [],
+                })
+                return
+            with self._cloud_lock:
+                stopped = self._cloud_stop
+            if stopped:
+                with self._cloud_lock:
+                    self._cloud_starting = False
+                forget_tokens()
+                return
+        self._emit('cloud_verified', {})
         ledger = Ledger(ledger_path or (APP_DATA / 'cloud-receipts.sqlite3'))
         try:
             scope = collection_scope(credentials['key'])
@@ -315,14 +357,20 @@ class App(BridgeWindow):
         self.connected = {"studio": False, "echo3d": False}
         self.demo_ready = False
         self._restarting = False
-        self._pending_confirmations: list[dict] = []
-        self._active_confirmation: dict | None = None
         self._update_checked = False
+        self._pending_credentials: dict | None = None
         self._update_seen = None
         self.updater = Updater(__version__, APP_DATA / 'updates',
                                is_busy=self._update_busy, on_restart=self._restart_for_update)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._build_ui()
+        try:
+            remembered = load_credentials()
+        except (OSError, ValueError, TypeError) as exc:
+            remembered = {}
+            self._log(f'Unable to read saved echo3D credentials: {exc}')
+        if remembered:
+            self.populate_cloud_credentials(remembered)
         self.show_update(self._update_display())
         self._log(f'Server running on port: {PORT}')
         if settings_error:
@@ -340,6 +388,8 @@ class App(BridgeWindow):
         if not self.demo_ready:
             self._log('echo3D upload is available once the bridge is running.')
             return
+        if self._echo_verifying:
+            return
         if self.runtime.cloud_active():
             if messagebox.askyesno(
                     'Disconnect echo3D',
@@ -351,7 +401,9 @@ class App(BridgeWindow):
         credentials = self.ask_cloud_credentials()
         if not credentials:
             return
+        self._pending_credentials = dict(credentials)
         if not self.runtime.start_cloud(credentials):
+            self._pending_credentials = None
             self._log('echo3D receiver is already running.')
 
     def _drain_events(self):
@@ -403,10 +455,26 @@ class App(BridgeWindow):
                     self.show_result(event, payload)
                     self._log(payload.get('message') or payload.get('fileName', ''))
                     if payload.get('localPath'): self._log('Local file: ' + payload['localPath'])
-                elif event == 'confirmation_pending':
-                    self._enqueue_confirmation(payload)
                 elif event == "peer_disconnected":
                     self._log(f"{payload.get('role')} disconnected")
+                elif event == 'cloud_verifying':
+                    self.note_echo3d_verifying()
+                    self._log('Verifying echo3D credentials…')
+                elif event == 'cloud_verified':
+                    self.clear_credential_errors()
+                    if self._pending_credentials:
+                        try:
+                            save_credentials(self._pending_credentials)
+                        except OSError as exc:
+                            self._log(f'Unable to save echo3D credentials: {exc}')
+                        self._pending_credentials = None
+                    self._log('echo3D credentials verified.')
+                elif event == 'cloud_auth_failed':
+                    self._pending_credentials = None
+                    self.note_echo3d(False)
+                    self.show_credential_error(payload.get('fields') or (),
+                                               payload.get('ui_message') or payload.get('message') or '填写错误')
+                    self._log('echo3D verification failed: ' + (payload.get('message') or 'Invalid credentials'))
                 elif event == 'cloud_log':
                     if payload.get('message'):
                         self._log(payload['message'])
@@ -491,47 +559,13 @@ class App(BridgeWindow):
     def _restart_for_update(self):
         self._restarting = True
 
-    def _enqueue_confirmation(self, item: dict):
-        delivery_id = item.get('deliveryId')
-        if not delivery_id:
-            return
-        if self._active_confirmation and self._active_confirmation.get('deliveryId') == delivery_id:
-            return
-        if any(entry.get('deliveryId') == delivery_id for entry in self._pending_confirmations):
-            return
-        self._pending_confirmations.append(item)
-        if self._active_confirmation is None:
-            self._advance_confirmation()
-
-    def _advance_confirmation(self):
-        self._active_confirmation = self._pending_confirmations.pop(0) if self._pending_confirmations else None
-        self.show_pending_confirmation(self._active_confirmation)
-        if self._active_confirmation is not None:
-            self._log(f"Awaiting upload confirmation: {self._active_confirmation.get('fileName', 'model.glb')}")
-
-    def _confirm_upload(self):
-        item = self._active_confirmation
-        if not item:
-            return
-        self.runtime.decide_upload(item['deliveryId'], True)
-        self._log(f"Confirmed upload: {item.get('fileName', 'model.glb')}")
-        self._advance_confirmation()
-
-    def _cancel_upload(self):
-        item = self._active_confirmation
-        if not item:
-            return
-        self.runtime.decide_upload(item['deliveryId'], False)
-        self._log(f"Cancelled upload: {item.get('fileName', 'model.glb')}")
-        self._advance_confirmation()
-
     def _set_peer(self, role: str, connected: bool):
         if self.connected[role] != connected:
             self._log(f"{role} {'Connected' if connected else 'disconnected'}")
         self.connected[role] = connected
         if role == 'echo3d':
-            self.peer_labels[role].configure(text='Connected' if connected else 'Not connected',
-                                             text_color=GREEN if connected else MUTED)
+            if self._echo_verifying and not connected:
+                return
             self.note_echo3d(connected)
         self._apply_connection_headline()
 

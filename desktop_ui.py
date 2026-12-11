@@ -38,6 +38,14 @@ def _set_windows_app_id():
     if sys.platform != 'win32':
         return
     try:
+        # Activate Per-Monitor v2 DPI awareness BEFORE Tk creates any HWND so window/class icon metrics use native DPI.
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except (AttributeError, OSError):
+            pass
+    try:
         shell32 = ctypes.windll.shell32
         shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     except (AttributeError, OSError):
@@ -48,10 +56,17 @@ class BridgeWindow(ctk.CTk):
     def __init__(self, *args, **kwargs):
         _set_windows_app_id()
         self._win_icons = []
+        self._icon_job = None
+        self._loaded_icon_pair = None
         super().__init__(*args, **kwargs)
 
     def _apply_windows_icon(self, icon_path: Path):
-        self.iconbitmap(default=str(icon_path))
+        if not self.winfo_exists():
+            return
+        # Tell CustomTkinter not to overwrite our icon with CustomTkinter_icon_Windows.ico at 200ms.
+        # Do NOT call Tk's wm_iconbitmap / wm_iconphoto: Tk's Win32 icon converter point-samples or smears
+        # 16x16 into GCLP_HICON and wipes WM_SETICON whenever the wrapper window maps.
+        self._iconbitmap_method_called = True
         try:
             from ctypes import wintypes
             user32 = ctypes.windll.user32
@@ -65,19 +80,46 @@ class BridgeWindow(ctk.CTk):
             get_parent = user32.GetParent
             get_parent.argtypes = [wintypes.HWND]
             get_parent.restype = wintypes.HWND
+            set_class_ptr = getattr(user32, 'SetClassLongPtrW', None) or getattr(user32, 'SetClassLongW')
+            set_class_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            set_class_ptr.restype = ctypes.c_void_p
 
             hwnd = get_parent(self.winfo_id()) or self.winfo_id()
-            sm_cxsmicon = user32.GetSystemMetrics(49) or 16
-            sm_cysmicon = user32.GetSystemMetrics(50) or 16
-            # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x0010, WM_SETICON = 0x0080
-            small = load_image(None, str(icon_path), 1, sm_cxsmicon, sm_cysmicon, 0x0010)
-            big = load_image(None, str(icon_path), 1, 256, 256, 0x0010)
+            try:
+                get_dpi = user32.GetDpiForWindow
+                get_dpi.argtypes = [wintypes.HWND]
+                get_dpi.restype = wintypes.UINT
+                dpi = get_dpi(hwnd) or 96
+                metrics_dpi = user32.GetSystemMetricsForDpi
+                metrics_dpi.argtypes = [ctypes.c_int, wintypes.UINT]
+                metrics_dpi.restype = ctypes.c_int
+                sm_cxsmicon = metrics_dpi(49, dpi) or 16
+                sm_cysmicon = metrics_dpi(50, dpi) or 16
+                sm_cxicon = metrics_dpi(11, dpi) or 32
+                sm_cyicon = metrics_dpi(12, dpi) or 32
+            except (AttributeError, OSError):
+                sm_cxsmicon = user32.GetSystemMetrics(49) or 16
+                sm_cysmicon = user32.GetSystemMetrics(50) or 16
+                sm_cxicon = user32.GetSystemMetrics(11) or 32
+                sm_cyicon = user32.GetSystemMetrics(12) or 32
+
+            spec = (str(icon_path), sm_cxsmicon, sm_cysmicon, sm_cxicon, sm_cyicon)
+            if self._loaded_icon_pair and self._loaded_icon_pair[0] == spec:
+                _, small, big = self._loaded_icon_pair
+            else:
+                small = load_image(None, str(icon_path), 1, sm_cxsmicon, sm_cysmicon, 0x0010)
+                big = load_image(None, str(icon_path), 1, sm_cxicon, sm_cyicon, 0x0010)
+                if small:
+                    self._win_icons.append(small)
+                if big:
+                    self._win_icons.append(big)
+                self._loaded_icon_pair = (spec, small, big)
             if small:
-                self._win_icons.append(small)
                 send_msg(hwnd, 0x0080, 0, small)
+                set_class_ptr(hwnd, -34, small)  # GCLP_HICONSM
             if big:
-                self._win_icons.append(big)
                 send_msg(hwnd, 0x0080, 1, big)
+                set_class_ptr(hwnd, -14, big)    # GCLP_HICON
         except (AttributeError, OSError, tk.TclError):
             pass
 
@@ -96,15 +138,31 @@ class BridgeWindow(ctk.CTk):
                             anchor=anchor, **kwargs)
 
     def _button(self, parent, text, command, primary=False, image=None, **kwargs):
-        button = ctk.CTkButton(parent, text=text, command=command, height=32,
-                             image=image, compound='left',
+        height = kwargs.pop('height', 32)
+        text_color = kwargs.pop('text_color', BG if primary else TEXT)
+        border_spacing = kwargs.pop('border_spacing', 0 if height <= 30 else 2)
+        button = ctk.CTkButton(parent, text=text, command=command, height=height,
+                             image=image, compound='left', border_spacing=border_spacing,
                              corner_radius=6, font=ctk.CTkFont('Segoe UI', 13),
                              fg_color=YELLOW if primary else FIELD_BACKGROUND,
                              hover_color='#E3B400' if primary else '#2a2a2e',
                              border_width=0 if primary else 1,
                              border_color=FIELD_BORDER,
-                             text_color=BG if primary else TEXT,
+                             text_color=text_color,
                              text_color_disabled=DIM, **kwargs)
+        if image is None:
+            base_create_grid = button._create_grid
+
+            def _centered_grid():
+                base_create_grid()
+                if button._text_label is not None:
+                    # Cancel Segoe UI's top internal leading so glyph cap-to-baseline sits centered vertically.
+                    offset = max(2, round(3 * button._get_widget_scaling()))
+                    button._text_label.configure(borderwidth=0)
+                    button._text_label.grid_configure(pady=(0, offset))
+
+            button._create_grid = _centered_grid
+            _centered_grid()
         self._bind_keyboard(button)
         return button
 
@@ -198,6 +256,7 @@ class BridgeWindow(ctk.CTk):
                 status.grid(row=2, column=col)
                 self._echo_login_icon = self._image('icon-log-in.png', (14, 14))
                 self._echo_connected = False
+                self._echo_verifying = False
                 self._echo_status_icon = ctk.CTkLabel(status, text='', image=self._echo_login_icon, height=16)
                 self._echo_status_icon.pack(side='left')
                 label = self._label(status, 'Not connected', 11, RED, height=16)
@@ -242,26 +301,61 @@ class BridgeWindow(ctk.CTk):
         self.transfer_hint = self._label(sides, 'Models are saved locally, even while echo3D is offline.',
                                          11, MUTED, wraplength=320, justify='left')
         self.transfer_hint.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(6, 0))
-        self.confirm_frame = ctk.CTkFrame(transfer, fg_color=FIELD_BACKGROUND, border_width=1,
-                                          border_color=FIELD_BORDER, corner_radius=6)
-        self.confirm_frame.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(8, 0))
-        self.confirm_frame.grid_columnconfigure(0, weight=1)
-        self.confirm_label = self._label(self.confirm_frame, '', 12, TEXT, wraplength=300, justify='left')
-        self.confirm_label.grid(row=0, column=0, sticky='ew', padx=10, pady=(8, 6))
-        confirm_actions = ctk.CTkFrame(self.confirm_frame, fg_color='transparent')
-        confirm_actions.grid(row=1, column=0, sticky='e', padx=10, pady=(0, 8))
-        self.confirm_cancel_btn = self._button(confirm_actions, 'Cancel', self._cancel_upload, width=80)
-        self.confirm_cancel_btn.pack(side='left', padx=(0, 8))
-        self.confirm_upload_btn = self._button(confirm_actions, 'Upload to echo3D', self._confirm_upload,
-                                               primary=True, width=136)
-        self.confirm_upload_btn.pack(side='left')
-        self.confirm_frame.grid_remove()
         self._sync_transfer_rows()
 
-        storage = self._section(root, 2)
-        self.storage_open = False
         self._settings_closed = self._image('icon-chevron-right.png', (16, 16))
         self._settings_open = self._image('icon-chevron-down.png', (16, 16))
+
+        echo_section = self._section(root, 2)
+        self.echo_section = echo_section
+        self.echo_open = True
+        echo_head = ctk.CTkFrame(echo_section, fg_color='transparent')
+        echo_head.grid(row=1, column=0, sticky='ew')
+        ctk.CTkLabel(echo_head, text='', image=self._image('icon-echo3d.png', (16, 16))).pack(side='left')
+        self.echo_btn = ctk.CTkButton(echo_head, text='echo3D', image=self._settings_open, compound='right',
+                                     command=self._toggle_echo, height=28, anchor='w', corner_radius=6,
+                                     font=ctk.CTkFont('Segoe UI', 13, weight='bold'),
+                                     fg_color='transparent', hover_color='#2f2f33', text_color=TEXT)
+        self._bind_keyboard(self.echo_btn)
+        self.echo_btn.pack(side='left', padx=(6, 0))
+        echo_body = ctk.CTkFrame(echo_section, fg_color='transparent')
+        self._echo_body = echo_body
+        echo_body.grid(row=2, column=0, sticky='ew', pady=(2, 0))
+        echo_body.grid_columnconfigure(0, weight=1)
+        self.credential_entries = {}
+        self.credential_field_errors = {}
+        self._invalid_fields = set()
+        self._key_attention = False
+        fields = (('key', 'Collection key', True, False),
+                  ('clientId', 'API client ID', True, False),
+                  ('clientSecret', 'API client secret', True, False),
+                  ('secKey', 'Security key', True, True))
+        for index, (name, label, secret, optional) in enumerate(fields):
+            row = index * 2
+            caption = ctk.CTkFrame(echo_body, fg_color='transparent')
+            caption.grid(row=row, column=0, sticky='ew', pady=(4, 0))
+            caption.grid_columnconfigure(0, weight=1)
+            text = f'{label} (Optional)' if optional else label
+            self._label(caption, text, 11, MUTED, height=16).grid(row=0, column=0, sticky='w')
+            err_tag = self._label(caption, '', 11, RED, height=16, anchor='e')
+            err_tag.grid(row=0, column=1, sticky='e')
+            self.credential_field_errors[name] = err_tag
+            options = {'show': '*'} if secret else {}
+            entry = ctk.CTkEntry(echo_body, height=24, border_width=2, fg_color=FIELD_BACKGROUND,
+                                 border_color=FIELD_BORDER, text_color=TEXT, font=ctk.CTkFont('Consolas', 11), **options)
+            entry.grid(row=row + 1, column=0, sticky='ew', pady=(1, 0))
+            entry.bind('<KeyRelease>', lambda _event, field=name, widget=entry: self._restyle_key_entry(field, widget))
+            self.credential_entries[name] = entry
+        self.credential_error_label = self._label(echo_body, '', 11, RED, wraplength=320, justify='left')
+        login_row = ctk.CTkFrame(echo_body, fg_color='transparent')
+        login_row.grid(row=9, column=0, sticky='ew', pady=(8, 2))
+        self.login_btn = self._button(login_row, 'Log in', self.open_echo3d, primary=False,
+                                      width=88, height=28, text_color='#ffffff')
+        self.login_btn.pack(side='right')
+
+        storage = self._section(root, 3)
+        self.storage_section = storage
+        self.storage_open = False
         settings_head = ctk.CTkFrame(storage, fg_color='transparent')
         settings_head.grid(row=1, column=0, sticky='ew')
         ctk.CTkLabel(settings_head, text='', image=self._image('icon-settings.png', (16, 16))).pack(side='left')
@@ -273,33 +367,8 @@ class BridgeWindow(ctk.CTk):
         self.storage_btn.pack(side='left', padx=(6, 0))
         self._settings_body = ctk.CTkFrame(storage, fg_color='transparent')
         self._settings_body.grid_columnconfigure(0, weight=1)
-        echo_head = ctk.CTkFrame(self._settings_body, fg_color='transparent')
-        echo_head.grid(row=0, column=0, sticky='ew', pady=(2, 0))
-        ctk.CTkLabel(echo_head, text='', image=self._image('icon-echo3d.png', (16, 16)), height=18).pack(side='left')
-        self._label(echo_head, 'echo3D', 12, bold=True, height=18).pack(side='left', padx=(6, 0))
-        self.credential_entries = {}
-        self._key_attention = False
-        fields = (('key', 'Collection key', True, False),
-                  ('email', 'Account email', False, False),
-                  ('userKey', 'User Authentication Key', True, False),
-                  ('secKey', 'Security key', True, True))
-        for index, (name, label, secret, optional) in enumerate(fields):
-            row = 2 + index * 2
-            caption = ctk.CTkFrame(self._settings_body, fg_color='transparent')
-            caption.grid(row=row, column=0, sticky='ew', pady=(4, 0))
-            text = f'{label} (Optional)' if optional else label
-            self._label(caption, text, 11, MUTED, height=16).grid(row=0, column=0, sticky='w')
-            options = {'show': '*'} if secret else {}
-            entry = ctk.CTkEntry(self._settings_body, height=24, border_width=2, fg_color=FIELD_BACKGROUND,
-                                 border_color=FIELD_BORDER, text_color=TEXT, font=ctk.CTkFont('Consolas', 11), **options)
-            entry.grid(row=row + 1, column=0, sticky='ew', pady=(1, 0))
-            if name != 'secKey':
-                entry.bind('<KeyRelease>', lambda _event, widget=entry: self._restyle_key_entry(widget))
-            self.credential_entries[name] = entry
-        ctk.CTkFrame(self._settings_body, height=1, corner_radius=0, fg_color='#3c3c42').grid(
-            row=11, column=0, sticky='ew', pady=(4, 0))
         self._cache_head = ctk.CTkFrame(self._settings_body, fg_color='transparent')
-        self._cache_head.grid(row=12, column=0, sticky='ew', pady=(8, 0))
+        self._cache_head.grid(row=0, column=0, sticky='ew', pady=(6, 0))
         self._cache_head.grid_columnconfigure(0, weight=1)
         self._label(self._cache_head, 'Cache Directory', 11, MUTED).grid(row=0, column=0, sticky='w')
         self._cache_actions = ctk.CTkFrame(self._cache_head, fg_color='transparent')
@@ -321,7 +390,7 @@ class BridgeWindow(ctk.CTk):
         self.open_folder_btn = self._icon_button(path_row, self._image('icon-folder.png', (14, 14)), self.open_inbox)
         self.open_folder_btn.grid(row=0, column=1, padx=(6, 0))
 
-        log_section = self._section(root, 3, pady=(8, 4))
+        log_section = self._section(root, 4, pady=(8, 4))
         self.log_frame = log_section
         self.log_open = True
         log_header = ctk.CTkFrame(log_section, fg_color='transparent')
@@ -363,6 +432,8 @@ class BridgeWindow(ctk.CTk):
         icon = ROOT / 'assets' / 'bridge.ico'
         if sys.platform == 'win32' and icon.exists():
             self._apply_windows_icon(icon)
+            self.bind('<Map>', lambda _e, p=icon: self._apply_windows_icon(p), add='+')
+            self._icon_job = self.after(250, lambda p=icon: self._apply_windows_icon(p))
         self.after_idle(self._sync_scroll)
 
     def _mount_scroll(self):
@@ -495,12 +566,35 @@ class BridgeWindow(ctk.CTk):
         return 'break'
 
     def destroy(self):
+        if getattr(self, '_icon_job', None):
+            try:
+                self.after_cancel(self._icon_job)
+            except tk.TclError:
+                pass
+            self._icon_job = None
         for sequence in ('<MouseWheel>', '<Button-4>', '<Button-5>'):
             try:
                 self.unbind_all(sequence)
             except tk.TclError:
                 pass
+        if sys.platform == 'win32' and getattr(self, '_win_icons', None):
+            try:
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                get_parent = user32.GetParent
+                get_parent.argtypes = [wintypes.HWND]
+                get_parent.restype = wintypes.HWND
+                set_class_ptr = getattr(user32, 'SetClassLongPtrW', None) or getattr(user32, 'SetClassLongW')
+                set_class_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+                set_class_ptr.restype = ctypes.c_void_p
+                hwnd = get_parent(self.winfo_id()) or self.winfo_id()
+                if hwnd:
+                    set_class_ptr(hwnd, -34, 0)
+                    set_class_ptr(hwnd, -14, 0)
+            except (AttributeError, OSError, tk.TclError):
+                pass
         super().destroy()
+        self._loaded_icon_pair = None
         if sys.platform == 'win32' and getattr(self, '_win_icons', None):
             try:
                 from ctypes import wintypes
@@ -523,66 +617,142 @@ class BridgeWindow(ctk.CTk):
             signature = ('ready', text)
             options = {'text': text, 'image': self._download_icon, 'fg_color': YELLOW, 'hover_color': '#ffcf1a',
                        'text_color': BG, 'width': 128, 'height': 28, 'border_width': 0, 'state': 'normal'}
-            hint = ''
         else:
-            hint = '' if display.label == 'Check for updates' else display.label
             state = 'disabled' if display.busy else 'normal'
-            signature = ('idle', state, hint)
+            signature = ('idle', state)
             options = {'text': '', 'image': self._refresh_icon, 'fg_color': '#27272b', 'hover_color': '#34343a',
                        'text_color': TEXT, 'width': 28, 'height': 28, 'border_width': 1,
                        'border_color': '#3e3e44', 'state': state}
         if self._update_signature != signature:
             self.update_btn.configure(**options)
             self._update_signature = signature
-        if self.version_hint.cget('text') != hint:
-            self.version_hint.configure(text=hint)
+        if self.version_hint.cget('text') != '':
+            self.version_hint.configure(text='')
 
     def ask_cloud_credentials(self):
-        """Read the keys already typed in this panel. Nothing is written to disk."""
+        """Read the keys already typed in this panel."""
         values = {name: widget.get().strip() for name, widget in self.credential_entries.items()}
-        if not values['key'] or not values['email'] or not values['userKey']:
-            if not self.storage_open:
-                self._toggle_storage()
+        if not values['key'] or not values['clientId'] or not values['clientSecret']:
             self._mark_missing_keys(values)
-            messagebox.showinfo('Connect echo3D', 'Enter the echo3D keys in Settings.', parent=self)
+            messagebox.showinfo('Connect echo3D', 'Enter the Collection key and the echo3D API client ID and secret.', parent=self)
             return None
-        if not messagebox.askokcancel('Upload to echo3D',
-                                      'Upload every queued and new model to this collection?',
-                                      parent=self):
-            return None
-        credentials = {'key': values['key'], 'email': values['email'], 'userKey': values['userKey']}
+        credentials = {'key': values['key'], 'clientId': values['clientId'], 'clientSecret': values['clientSecret']}
         if values['secKey']:
             credentials['secKey'] = values['secKey']
-        self._key_attention = False
-        for name in ('key', 'email', 'userKey'):
-            self.credential_entries[name].configure(border_color=FIELD_BORDER)
-        for widget in self.credential_entries.values():
-            widget.delete(0, 'end')
+        self.clear_credential_errors()
         return credentials
 
-    def _mark_missing_keys(self, values):
-        self._key_attention = True
+    def clear_credential_errors(self):
+        self._key_attention = False
+        self._invalid_fields.clear()
+        for name, entry in self.credential_entries.items():
+            entry.configure(border_color=FIELD_BORDER)
+            self.credential_field_errors[name].configure(text='')
+        self.credential_error_label.configure(text='')
+        self.credential_error_label.grid_forget()
+
+    def populate_cloud_credentials(self, credentials: dict | None):
+        """Fill the masked credential entries from remembered user settings."""
+        self.clear_credential_errors()
+        data = credentials or {}
+        for name, widget in self.credential_entries.items():
+            widget.delete(0, 'end')
+            value = data.get(name)
+            if isinstance(value, str) and value:
+                widget.insert(0, value)
+
+    def show_credential_error(self, fields, message='填写错误'):
+        if not self.echo_open:
+            self._toggle_echo()
+        self._key_attention = False
+        bad = set(fields or ())
+        self._invalid_fields = set(bad)
         first = None
-        for name in ('key', 'email', 'userKey'):
+        for name in ('key', 'clientId', 'clientSecret', 'secKey'):
             entry = self.credential_entries[name]
-            empty = not values[name]
-            entry.configure(border_color=RED if empty else FIELD_BORDER)
-            if empty and first is None:
+            invalid = name in bad
+            entry.configure(border_color=RED if invalid else FIELD_BORDER)
+            self.credential_field_errors[name].configure(text='填写错误' if invalid else '')
+            if invalid and first is None:
                 first = entry
+        if message:
+            self.credential_error_label.configure(text=message)
+            self.credential_error_label.grid(row=8, column=0, sticky='ew', pady=(6, 2))
+        else:
+            self.credential_error_label.configure(text='')
+            self.credential_error_label.grid_forget()
+        self._relayout(self._echo_body)
         if first is not None:
             first.focus()
 
-    def _restyle_key_entry(self, entry):
-        if self._key_attention:
-            entry.configure(border_color=FIELD_BORDER if entry.get().strip() else RED)
+    def _mark_missing_keys(self, values):
+        if not self.echo_open:
+            self._toggle_echo()
+        self._key_attention = True
+        self._invalid_fields.clear()
+        first = None
+        for name in ('key', 'clientId', 'clientSecret', 'secKey'):
+            entry = self.credential_entries[name]
+            empty = (name != 'secKey') and not values[name]
+            entry.configure(border_color=RED if empty else FIELD_BORDER)
+            self.credential_field_errors[name].configure(text='请填写' if empty else '')
+            if empty and first is None:
+                first = entry
+        self.credential_error_label.configure(text='请先填写标红的必填项')
+        self.credential_error_label.grid(row=8, column=0, sticky='ew', pady=(6, 2))
+        self._relayout(self._echo_body)
+        if first is not None:
+            first.focus()
+
+    def _restyle_key_entry(self, name, entry):
+        if name in self._invalid_fields:
+            self._invalid_fields.discard(name)
+            entry.configure(border_color=FIELD_BORDER)
+            self.credential_field_errors[name].configure(text='')
+            if not self._invalid_fields:
+                self.credential_error_label.configure(text='')
+                self.credential_error_label.grid_forget()
+                self._relayout()
+        elif self._key_attention and name != 'secKey':
+            filled = bool(entry.get().strip())
+            entry.configure(border_color=FIELD_BORDER if filled else RED)
+            self.credential_field_errors[name].configure(text='' if filled else '请填写')
+            if all(self.credential_entries[k].get().strip() for k in ('key', 'clientId', 'clientSecret')):
+                self._key_attention = False
+                self.credential_error_label.configure(text='')
+                self.credential_error_label.grid_forget()
+                self._relayout()
+
+    def note_echo3d_verifying(self):
+        self._echo_verifying = True
+        self._echo_connected = False
+        self._echo_status_icon.configure(image=self._echo_login_icon)
+        label = self.peer_labels.get('echo3d')
+        if label is not None:
+            label.configure(text='Verifying…', text_color=YELLOW)
+        if hasattr(self, 'login_btn'):
+            self.login_btn.configure(text='Verifying…', state='disabled',
+                                     fg_color=FIELD_BACKGROUND, hover_color='#2a2a2e',
+                                     border_width=1, border_color=FIELD_BORDER, text_color=DIM)
 
     def note_echo3d(self, connected):
+        self._echo_verifying = False
         self._echo_connected = bool(connected)
         icon = self._globe_icon if connected else self._echo_login_icon
         self._echo_status_icon.configure(image=icon)
         label = self.peer_labels.get('echo3d')
         if label is not None:
-            label.configure(text_color=GREEN if connected else RED)
+            label.configure(text='Connected' if connected else 'Not connected',
+                            text_color=GREEN if connected else RED)
+        if hasattr(self, 'login_btn'):
+            if connected:
+                self.login_btn.configure(text='Log out', state='normal',
+                                         fg_color=FIELD_BACKGROUND, hover_color='#2a2a2e',
+                                         border_width=1, border_color=FIELD_BORDER, text_color='#ffffff')
+            else:
+                self.login_btn.configure(text='Log in', state='normal',
+                                         fg_color=FIELD_BACKGROUND, hover_color='#2a2a2e',
+                                         border_width=1, border_color=FIELD_BORDER, text_color='#ffffff')
 
     def _bind_echo_status(self, status, label):
         def activate(_event=None):
@@ -590,9 +760,13 @@ class BridgeWindow(ctk.CTk):
             return 'break'
 
         def hover(_event=None):
+            if self._echo_verifying:
+                return
             label.configure(text_color='#fda4af' if not self._echo_connected else '#6ee7b7')
 
         def leave(_event=None):
+            if self._echo_verifying:
+                return
             x, y = status.winfo_pointerxy()
             inside = (status.winfo_rootx() <= x < status.winfo_rootx() + status.winfo_width()
                       and status.winfo_rooty() <= y < status.winfo_rooty() + status.winfo_height())
@@ -625,6 +799,18 @@ class BridgeWindow(ctk.CTk):
             self.transfer_label.grid(row=2, column=0, columnspan=2, sticky='w', pady=(2, 4))
         else:
             self.transfer_label.grid_forget()
+
+    def _toggle_echo(self):
+        self.echo_open = not self.echo_open
+        if self.echo_open:
+            self._echo_body.grid(row=2, column=0, sticky='ew', pady=(2, 0))
+            self.echo_btn.configure(image=self._settings_open)
+            reveal = self._echo_body
+        else:
+            self._echo_body.grid_remove()
+            self.echo_btn.configure(image=self._settings_closed)
+            reveal = None
+        self._relayout(reveal)
 
     def _toggle_storage(self):
         self.storage_open = not self.storage_open
@@ -697,7 +883,7 @@ class BridgeWindow(ctk.CTk):
             height = self._fit_height(560)
         else:
             natural = int((content + footer + 12) / scale)
-            height = min(max(natural, 540), self._fit_height(620))
+            height = min(max(natural, 540), self._fit_height(740))
         self.geometry(f'400x{max(height, 320)}')
         try:
             self.update_idletasks()
@@ -848,20 +1034,3 @@ class BridgeWindow(ctk.CTk):
                     else payload.get('message', 'Download needs attention'))
             self._set_progress_note(note, YELLOW if success else RED)
         self._sync_transfer_rows()
-
-    def _confirm_upload(self):
-        pass
-
-    def _cancel_upload(self):
-        pass
-
-    def show_pending_confirmation(self, item):
-        if not item:
-            self.confirm_label.configure(text='')
-            self.confirm_frame.grid_remove()
-            return
-        name = item.get('fileName') or 'model.glb'
-        size = int(item.get('size') or 0)
-        size_text = f'{size / (1024 * 1024):.1f} MB' if size >= 1024 * 1024 else f'{max(1, (size + 1023) // 1024)} KB'
-        self.confirm_label.configure(text=f'Confirm upload to echo3D: {name} ({size_text})')
-        self.confirm_frame.grid()

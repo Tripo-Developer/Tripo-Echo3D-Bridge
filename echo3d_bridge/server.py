@@ -91,7 +91,7 @@ class Transfer:
 
 class Relay:
     def __init__(self, event_sink: Callable[[str, dict], None] | None = None,
-                 receipt_timeout: float = 30, import_timeout: float = 300,
+                 receipt_timeout: float = 30, import_timeout: float = 1500,
                  inbox: Path | None = None,
                  pairing_token: str | None = None,
                  require_pairing_for: tuple[str, ...] = (),

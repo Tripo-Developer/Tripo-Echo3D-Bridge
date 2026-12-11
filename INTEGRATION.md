@@ -1,6 +1,6 @@
 # Tripo to echo3D: cloud upload receiver with echo3D errors in the Bridge
 
-This adds the echo3D upload workflow on top of the local bridge transfer: a cloud receiver uploads delivered models to echo3D and shows the actual echo3D error in the Bridge transfer panel and Logs, not only in the receiver terminal. No delivery ID, diagnose or reconciliation command is needed for normal uploads. Click **echo3D** in the desktop window to enter credentials and start this receiver. The installed v0.2.2 binary does not include that control; run `python desktop_main.py` from this revision. The window displays the receiver's failure reason.
+This adds the echo3D upload workflow on top of the local bridge transfer: a cloud receiver uploads delivered models to echo3D and shows the actual echo3D error in the Bridge transfer panel and Logs, not only in the receiver terminal. No delivery ID, diagnose or reconciliation command is needed for normal uploads. Click **echo3D** in the desktop window to enter credentials and start this receiver. echo3D requires an OAuth 2.0 access token on every API request, so the receiver asks for an echo3D API client ID and secret (create one in the echo3D console under Collections & Sharing > Security > API clients) and exchanges them for a short-lived bearer token. Account email and User Authentication Key are no longer used. The installed v0.2.2 binary does not include that control; run `python desktop_main.py` from this revision. The window displays the receiver's failure reason.
 
 ## Setup on macOS / Linux
 
@@ -12,17 +12,23 @@ python3 -m venv .venv
 .venv/bin/python cloud_receiver.py
 ```
 
-Enter collection key, account email, User Authentication Key and optional Security Key locally when prompted. Type UPLOAD to start. Keep this Terminal open and send models from Tripo as before. Close the browser demo receiver if it is connected: only one echo3D receiver can connect at a time.
+Enter collection key, API client ID, API client secret and optional Security Key locally when prompted. Type UPLOAD to start. Keep this Terminal open and send models from Tripo as before. Close the browser demo receiver if it is connected: only one echo3D receiver can connect at a time.
 
 On Windows: create the environment with `py -3 -m venv .venv` and use `.venv\Scripts\python.exe` instead of `.venv/bin/python` in the next commands.
 
-The desktop window starts the same receiver. Click **echo3D**, enter the collection key, account email, User Authentication Key and optional Security Key, then confirm. Credentials stay in that session and are not written to disk. Close the browser demo first; only one echo3D receiver can be connected. Disconnect from the same control, or close the window.
+The desktop window starts the same receiver. Click **echo3D**, enter the collection key, API client ID, API client secret and optional Security Key, then confirm. Credentials stay in that session and are not written to disk. Close the browser demo first; only one echo3D receiver can be connected. Disconnect from the same control, or close the window.
 
 ## What you will see
 
 Success prints `ACCEPTED by echo3D. Entry ...`. That entry ID is output, not input. Acceptance does not mean thumbnail generation or conversion has finished.
 
 A rejected request now shows the HTTP status and echo3D response detail in the Bridge transfer panel and Logs, for example `Delivery failed: HTTP 400; echo3D: {"error": "Duplicate content"}; inspect the collection before retrying. Reconnect echo3D to retry.` The receiver terminal prints the same detail. Response text is capped, terminal control characters are removed, and supplied credentials / common credential fields are redacted before display. Do not post keys or unreviewed logs.
+
+## Authentication
+
+The receiver posts `grant_type=client_credentials` to `https://api.echo3D.com/oauth/token` with the API client as HTTP Basic credentials, then sends `Authorization: Bearer <access token>` with every upload. The token is cached in memory only and reused until about a minute before it expires; it is dropped when the receiver disconnects. The client ID and secret are sent only to the token endpoint, never in the upload form. If echo3D rejects a cached token with `401 invalid_token`, the receiver gets a new one and repeats that upload once. A rejection of a freshly issued token, or of the API client itself, is shown in the Bridge and is not retried.
+
+Because an authentication rejection happens before echo3D processes the upload, it does not leave a blocking receipt: after fixing the credentials, reconnect echo3D and the queued model uploads normally. Deliveries that were already marked uncertain by earlier failed attempts stay blocked until you inspect the collection and run `resolve` as described below.
 
 ## Upload behavior
 
