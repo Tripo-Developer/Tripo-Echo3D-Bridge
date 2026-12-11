@@ -1,4 +1,5 @@
 """Native widget regression checks; require a desktop/display session."""
+import sys
 import tempfile
 import gc
 import unittest
@@ -8,14 +9,16 @@ from unittest.mock import patch
 import customtkinter as ctk
 
 from desktop_app import App
-from desktop_ui import GREEN, RED, YELLOW
-from echo3d_bridge.settings import clear_cached_transfers
+from desktop_ui import FIELD_BACKGROUND, FIELD_BORDER, GREEN, RED, YELLOW
+from echo3d_bridge.settings import clear_cached_transfers, load_credentials, save_credentials
 
 
 class DesktopTests(unittest.TestCase):
     def test_event_states_and_actions(self):
         with tempfile.TemporaryDirectory() as folder, \
                 patch('desktop_app.load_inbox', return_value=Path(folder)), \
+                patch('desktop_app.load_credentials', return_value={}), \
+                patch('desktop_app.save_credentials'), \
                 patch('desktop_app.RelayRuntime.start'), \
                 patch('desktop_app.RelayRuntime.stop'), \
                 patch('desktop_app.Updater.start_check'), \
@@ -28,6 +31,8 @@ class DesktopTests(unittest.TestCase):
                     app._drain_events()
 
                 self.assertFalse(app.demo_ready)
+                self.assertFalse(app.runtime.require_confirmation)
+                self.assertFalse(hasattr(app, 'confirm_frame'))
                 self.assertEqual(app.version_hint.cget('text'), '')
                 self.assertEqual(str(app.update_btn.cget('state')), 'normal')
                 emit('port_in_use', port=60710, retryInterval=3)
@@ -55,6 +60,7 @@ class DesktopTests(unittest.TestCase):
                 self.assertTrue(app.demo_ready)
                 emit('connections', studioConnected=True, echo3dConnected=False)
                 self.assertEqual(app.status_var.get(), 'Connected')
+                self.assertEqual(app.version_hint.cget('text'), '')
                 self.assertEqual(app.status_badge.cget('text_color'), GREEN)
                 self.assertIn('Connected', app.peer_labels['studio'].cget('text'))
                 self.assertIn('Not connected', app.peer_labels['echo3d'].cget('text'))
@@ -136,7 +142,19 @@ class DesktopTests(unittest.TestCase):
                 self.assertFalse(app.log_open)
                 self.assertEqual(app.log.grid_info(), {})
                 app.log_btn.invoke()
+                self.assertTrue(app.echo_open)
+                self.assertTrue(app._echo_body.grid_info())
+                app.echo_btn.invoke()
+                self.assertFalse(app.echo_open)
+                self.assertEqual(app._echo_body.grid_info(), {})
+                app.echo_btn.invoke()
+                app.update()
+                self.assertTrue(app.echo_open)
+                self.assertTrue(app._echo_body.grid_info())
                 self.assertFalse(app.storage_open)
+                self.assertLess(int(app.echo_section.grid_info()['row']), int(app.storage_section.grid_info()['row']))
+                self.assertLess(app.echo_section.winfo_rooty(), app.storage_section.winfo_rooty())
+                self.assertAlmostEqual(right_edge(app.login_btn), right_edge(app.update_btn), delta=2)
                 self.assertEqual(app.cache_entry.grid_info(), {})
                 app.storage_btn.invoke()
                 app.update()
@@ -213,10 +231,136 @@ class DesktopTests(unittest.TestCase):
                 gc.collect()
 
 
+class CloudCredentialPromptTests(unittest.TestCase):
+    def test_asks_for_the_api_client_highlights_errors_and_remembers_verified_credentials(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cred_file = Path(folder) / 'credentials.dat'
+            save_credentials({
+                'key': 'saved-collection',
+                'clientId': 'saved-id',
+                'clientSecret': 'saved-secret',
+                'secKey': 'saved-sec',
+            }, cred_file)
+            if sys.platform == 'win32':
+                self.assertNotIn(b'saved-secret', cred_file.read_bytes())
+
+            with patch('desktop_app.load_inbox', return_value=Path(folder)), \
+                    patch('desktop_app.load_credentials', side_effect=lambda: load_credentials(cred_file)), \
+                    patch('desktop_app.save_credentials', side_effect=lambda c: save_credentials(c, cred_file)), \
+                    patch('desktop_app.RelayRuntime.start'), \
+                    patch('desktop_app.RelayRuntime.stop'), \
+                    patch('desktop_app.Updater.start_check'), \
+                    patch('desktop_app.messagebox.showerror'):
+                app = App()
+                app.withdraw()
+                try:
+                    def emit(event, **payload):
+                        app.events.put((event, payload))
+                        app._drain_events()
+
+                    entries = app.credential_entries
+                    self.assertEqual(set(entries), {'key', 'clientId', 'clientSecret', 'secKey'})
+                    self.assertTrue(all(entry.cget('show') == '*' for entry in entries.values()))
+                    # Startup restores remembered credentials automatically.
+                    self.assertEqual(entries['key'].get(), 'saved-collection')
+                    self.assertEqual(entries['clientId'].get(), 'saved-id')
+                    self.assertEqual(entries['clientSecret'].get(), 'saved-secret')
+                    self.assertEqual(entries['secKey'].get(), 'saved-sec')
+
+                    # Clear entries to exercise missing-field validation.
+                    for entry in entries.values():
+                        entry.delete(0, 'end')
+                    entries['key'].insert(0, 'collection')
+                    entries['clientId'].insert(0, 'client-id')
+                    app.echo_btn.invoke()
+                    self.assertFalse(app.echo_open)
+                    with patch('desktop_ui.messagebox.showinfo') as info:
+                        self.assertIsNone(app.ask_cloud_credentials())
+                        info.assert_called_once()
+                    self.assertTrue(app.echo_open)
+                    self.assertFalse(app.storage_open)
+                    self.assertEqual(entries['clientSecret'].cget('border_color'), RED)
+                    self.assertEqual(app.credential_field_errors['clientSecret'].cget('text'), '请填写')
+                    self.assertEqual(entries['key'].cget('border_color'), FIELD_BORDER)
+                    entries['clientSecret'].insert(0, 'client-secret')
+                    entries['secKey'].insert(0, 'security')
+
+                    app.demo_ready = True
+                    self.assertEqual(app.login_btn.cget('text'), 'Log in')
+                    self.assertEqual(app.login_btn.cget('fg_color'), FIELD_BACKGROUND)
+                    self.assertEqual(app.login_btn.cget('text_color'), '#ffffff')
+                    with patch('desktop_ui.messagebox.askokcancel') as confirm_popup, \
+                            patch.object(app.runtime, 'start_cloud', return_value=True):
+                        app.login_btn.invoke()
+                        confirm_popup.assert_not_called()
+
+                    # While verifying, echo3D must NOT say Connected.
+                    emit('cloud_verifying')
+                    self.assertEqual(app.peer_labels['echo3d'].cget('text'), 'Verifying…')
+                    self.assertEqual(app.peer_labels['echo3d'].cget('text_color'), YELLOW)
+                    self.assertEqual(app.login_btn.cget('text'), 'Verifying…')
+                    self.assertEqual(str(app.login_btn.cget('state')), 'disabled')
+                    self.assertFalse(app._echo_connected)
+
+                    # On verification failure, previously saved credentials are NOT overwritten by bad inputs,
+                    # echo3D stays Not connected, wrong boxes turn red + 填写错误, and typed inputs remain.
+                    emit('cloud_auth_failed', fields=['key', 'clientSecret'],
+                         message='401/404', ui_message='填写错误：Collection key 或 API client secret 无效')
+                    self.assertEqual(load_credentials(cred_file)['key'], 'saved-collection')
+                    self.assertEqual(app.peer_labels['echo3d'].cget('text'), 'Not connected')
+                    self.assertEqual(app.peer_labels['echo3d'].cget('text_color'), RED)
+                    self.assertEqual(app.login_btn.cget('text'), 'Log in')
+                    self.assertEqual(str(app.login_btn.cget('state')), 'normal')
+                    self.assertFalse(app._echo_connected)
+                    self.assertEqual(entries['key'].cget('border_color'), RED)
+                    self.assertEqual(entries['clientSecret'].cget('border_color'), RED)
+                    self.assertEqual(entries['clientId'].cget('border_color'), FIELD_BORDER)
+                    self.assertEqual(app.credential_field_errors['key'].cget('text'), '填写错误')
+                    self.assertEqual(app.credential_field_errors['clientSecret'].cget('text'), '填写错误')
+                    self.assertEqual(app.credential_field_errors['clientId'].cget('text'), '')
+                    self.assertIn('填写错误', app.credential_error_label.cget('text'))
+                    self.assertEqual(entries['clientId'].get(), 'client-id')
+
+                    # Editing a red field resets its red border and tag.
+                    app._restyle_key_entry('key', entries['key'])
+                    self.assertEqual(entries['key'].cget('border_color'), FIELD_BORDER)
+                    self.assertEqual(app.credential_field_errors['key'].cget('text'), '')
+
+                    # Retry via Log in button and succeed: entries remain populated (masked with '*') and new verified values are saved.
+                    with patch('desktop_ui.messagebox.askokcancel') as confirm_popup, \
+                            patch.object(app.runtime, 'start_cloud', return_value=True):
+                        app.login_btn.invoke()
+                        confirm_popup.assert_not_called()
+                    emit('cloud_verified')
+                    emit('connections', studioConnected=True, echo3dConnected=True)
+                    self.assertEqual(app.login_btn.cget('text'), 'Log out')
+                    self.assertEqual(entries['key'].get(), 'collection')
+                    self.assertEqual(entries['clientId'].get(), 'client-id')
+                    self.assertEqual(entries['clientSecret'].get(), 'client-secret')
+                    self.assertEqual(entries['secKey'].get(), 'security')
+                    self.assertTrue(all(entry.cget('show') == '*' for entry in entries.values()))
+                    self.assertEqual(app.credential_error_label.cget('text'), '')
+                    self.assertEqual(load_credentials(cred_file), {
+                        'key': 'collection',
+                        'clientId': 'client-id',
+                        'clientSecret': 'client-secret',
+                        'secKey': 'security',
+                    })
+                    if sys.platform == 'win32':
+                        self.assertNotIn(b'client-secret', cred_file.read_bytes())
+                finally:
+                    app.runtime.loop.close()
+                    app.destroy()
+                    del app
+                    gc.collect()
+
+
 class ScrollTests(unittest.TestCase):
     def test_settings_then_log_stays_on_screen(self):
         with tempfile.TemporaryDirectory() as folder, \
                 patch('desktop_app.load_inbox', return_value=Path(folder)), \
+                patch('desktop_app.load_credentials', return_value={}), \
+                patch('desktop_app.save_credentials'), \
                 patch('desktop_app.RelayRuntime.start'), \
                 patch('desktop_app.RelayRuntime.stop'), \
                 patch('desktop_app.Updater.start_check'):
